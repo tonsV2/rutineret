@@ -529,6 +529,12 @@ def register_device(request):
             "active": True,
         },
     )
+    device_timezone = serializer.validated_data.get("timezone")
+    if device_timezone:
+        profile, _ = UserProfile.objects.get_or_create(user=request.user)
+        if not profile.timezone_override and profile.timezone != device_timezone:
+            profile.timezone = device_timezone
+            profile.save(update_fields=["timezone", "updated_at"])
     return Response(
         DeviceTokenSerializer(device).data,
         status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,

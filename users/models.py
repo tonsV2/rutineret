@@ -55,6 +55,10 @@ class UserProfile(models.Model):
     timezone = models.CharField(
         max_length=50, default="UTC", help_text="User's timezone for alarm scheduling"
     )
+    timezone_override = models.BooleanField(
+        default=False,
+        help_text="When set, the timezone was chosen manually and device-reported timezones are ignored",
+    )
     roles = models.ManyToManyField(Role, blank=True, related_name="users")
     is_public = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)

@@ -1,8 +1,17 @@
+import pytz
 from django.contrib.auth import authenticate
 from django.contrib.auth.password_validation import validate_password
 from rest_framework import serializers
 
 from .models import DeviceToken, Role, User, UserProfile
+
+
+def validate_timezone_name(value):
+    try:
+        pytz.timezone(value)
+    except pytz.UnknownTimeZoneError:
+        raise serializers.ValidationError(f"Unknown timezone: {value}")
+    return value
 
 
 class RoleSerializer(serializers.ModelSerializer):
@@ -17,6 +26,10 @@ class UserProfileSerializer(serializers.ModelSerializer):
     role_ids = serializers.ListField(
         child=serializers.IntegerField(), write_only=True, required=False
     )
+    timezone = serializers.CharField(
+        required=False, validators=[validate_timezone_name]
+    )
+
     class Meta:
         model = UserProfile
         fields = [
@@ -26,6 +39,7 @@ class UserProfileSerializer(serializers.ModelSerializer):
             "location",
             "website",
             "timezone",
+            "timezone_override",
             "roles",
             "role_ids",
             "is_public",
@@ -36,6 +50,11 @@ class UserProfileSerializer(serializers.ModelSerializer):
 
     def update(self, instance, validated_data):
         role_ids = validated_data.pop("role_ids", None)
+
+        # Setting a timezone through the profile is a manual choice, so it
+        # pins the value unless the request explicitly asks for automatic mode
+        if "timezone" in validated_data and "timezone_override" not in validated_data:
+            validated_data["timezone_override"] = True
 
         # Update profile fields
         for attr, value in validated_data.items():
@@ -192,8 +211,11 @@ class DeviceTokenSerializer(serializers.ModelSerializer):
     # Declared explicitly to drop the model's unique validator: registration
     # is an upsert, so an existing token must not fail validation.
     token = serializers.CharField()
+    timezone = serializers.CharField(
+        write_only=True, required=False, validators=[validate_timezone_name]
+    )
 
     class Meta:
         model = DeviceToken
-        fields = ["id", "token", "platform", "device_id", "active", "created_at"]
+        fields = ["id", "token", "platform", "device_id", "active", "created_at", "timezone"]
         read_only_fields = ["id", "active", "created_at"]

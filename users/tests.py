@@ -93,6 +93,80 @@ class UserProfileTestCase(APITestCase):
         self.assertEqual(self.profile.location, "New York")
 
 
+class TimezoneTestCase(APITestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(
+            username="testuser", email="test@example.com", password="testpass123"
+        )
+        self.profile = self.user.profile
+        self.client.force_authenticate(user=self.user)
+
+    def register_device(self, **extra):
+        url = reverse("users:register_device")
+        return self.client.post(url, {"token": "fcm-token", "platform": "android", **extra})
+
+    def test_device_registration_sets_timezone_automatically(self):
+        response = self.register_device(timezone="Europe/Copenhagen")
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.profile.refresh_from_db()
+        self.assertEqual(self.profile.timezone, "Europe/Copenhagen")
+        self.assertFalse(self.profile.timezone_override)
+
+    def test_device_registration_respects_manual_override(self):
+        self.profile.timezone = "America/New_York"
+        self.profile.timezone_override = True
+        self.profile.save()
+
+        response = self.register_device(timezone="Europe/Copenhagen")
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.profile.refresh_from_db()
+        self.assertEqual(self.profile.timezone, "America/New_York")
+
+    def test_device_registration_without_timezone_leaves_profile_untouched(self):
+        response = self.register_device()
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.profile.refresh_from_db()
+        self.assertEqual(self.profile.timezone, "UTC")
+
+    def test_device_registration_rejects_invalid_timezone(self):
+        response = self.register_device(timezone="Not/AZone")
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_profile_timezone_update_pins_override(self):
+        url = reverse("users:profile")
+        response = self.client.patch(url, {"timezone": "Europe/Copenhagen"})
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.profile.refresh_from_db()
+        self.assertEqual(self.profile.timezone, "Europe/Copenhagen")
+        self.assertTrue(self.profile.timezone_override)
+
+    def test_profile_can_return_to_automatic_timezone(self):
+        self.profile.timezone_override = True
+        self.profile.save()
+
+        url = reverse("users:profile")
+        response = self.client.patch(url, {"timezone_override": False})
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.profile.refresh_from_db()
+        self.assertFalse(self.profile.timezone_override)
+
+        self.register_device(timezone="Europe/Copenhagen")
+        self.profile.refresh_from_db()
+        self.assertEqual(self.profile.timezone, "Europe/Copenhagen")
+
+    def test_profile_rejects_invalid_timezone(self):
+        url = reverse("users:profile")
+        response = self.client.patch(url, {"timezone": "Not/AZone"})
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+
 class RoleTestCase(APITestCase):
     def setUp(self):
         self.user = User.objects.create_user(
