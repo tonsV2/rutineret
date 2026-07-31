@@ -105,10 +105,24 @@ class SendReminderPushTests(TestCase):
         data = push._build_data_payload(self.task, self.user, self.local_date)
         self.assertEqual(data["type"], "task_reminder")
         self.assertEqual(data["task_id"], str(self.task.id))
-        self.assertEqual(data["slot"], "3")  # 2026-07-09 is a Thursday
+        self.assertEqual(data["slot"], "0")  # daily tasks schedule in slot 0
         self.assertEqual(data["due_time"], "08:00")
         self.assertEqual(data["occurrence_key"], f"{self.task.id}:2026-07-09")
         self.assertTrue(all(isinstance(v, str) for v in data.values()))
+
+    def test_slot_matches_app_fallback_scheme(self):
+        # Must mirror alarmInstancesFor in the app: weekday for weekly and
+        # workdays tasks, 0 otherwise. 2026-07-09 is a Thursday (weekday 3).
+        for recurrence_type, expected in [
+            ("daily", "0"),
+            ("workdays", "3"),
+            ("weekly", "3"),
+            ("monthly", "0"),
+            ("yearly", "0"),
+        ]:
+            self.task.recurrence_type = recurrence_type
+            data = push._build_data_payload(self.task, self.user, self.local_date)
+            self.assertEqual(data["slot"], expected, recurrence_type)
 
     def test_unregistered_and_invalid_tokens_are_deactivated(self):
         good = DeviceToken.objects.create(

@@ -10,13 +10,23 @@ from datetime import timedelta
 from django.conf import settings
 
 
+def _slot_for(task, local_date):
+    """The weekday slot the app used when scheduling the local fallback for
+    this occurrence (task.id * 8 + slot): the weekday for weekly/workdays
+    tasks, 0 for daily/monthly/yearly. Must stay in sync with
+    alarmInstancesFor in the Flutter app's schedule_math.dart."""
+    if task.recurrence_type in ("weekly", "workdays"):
+        return local_date.weekday()
+    return 0
+
+
 def _build_data_payload(task, user, local_date):
     due_time = task.due_time.strftime("%H:%M") if task.due_time else ""
     body = f"{task.routine.name} · due at {due_time}" if due_time else task.routine.name
     return {
         "type": "task_reminder",
         "task_id": str(task.id),
-        "slot": str(local_date.weekday()),
+        "slot": str(_slot_for(task, local_date)),
         "title": task.title,
         "body": body,
         "routine_id": str(task.routine_id),
