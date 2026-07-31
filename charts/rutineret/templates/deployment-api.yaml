@@ -19,8 +19,6 @@ spec:
         {{- if .Values.api.podAnnotations }}
         {{- toYaml .Values.api.podAnnotations | nindent 8 }}
         {{- end }}
-        seccomp.security.alpha.kubernetes.io/pod: runtime/default
-        apparmor.security.beta.kubernetes.io/container: runtime-default
       labels:
         {{- include "rutineret.labels" . | nindent 8 }}
         component: api
@@ -73,8 +71,8 @@ spec:
                   name: {{ include "rutineret.fullname" . }}
                   key: POSTGRES_PASSWORD
                   {{- end }}
-            - name: REDIS_URL
-              value: "redis://default:$(REDIS_PASSWORD)@$(REDIS_HOST):$(REDIS_PORT)/0"
+            # REDIS_PASSWORD must be declared before REDIS_URL: Kubernetes only
+            # expands $(VAR) references to variables defined earlier in the list.
             - name: REDIS_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -85,6 +83,8 @@ spec:
                   name: {{ include "rutineret.fullname" . }}
                   key: REDIS_PASSWORD
                   {{- end }}
+            - name: REDIS_URL
+              value: "redis://default:$(REDIS_PASSWORD)@$(REDIS_HOST):$(REDIS_PORT)/0"
             - name: GOOGLE_OAUTH2_CLIENT_ID
               valueFrom:
                 secretKeyRef:
@@ -182,8 +182,8 @@ spec:
                 configMapKeyRef:
                   name: {{ include "rutineret.fullname" . }}
                   key: POSTGRES_DB
-            - name: REDIS_URL
-              value: "redis://default:$(REDIS_PASSWORD)@$(REDIS_HOST):$(REDIS_PORT)/0"
+            # REDIS_URL must come after the variables it references: Kubernetes
+            # only expands $(VAR) for variables defined earlier in the list.
             - name: REDIS_HOST
               valueFrom:
                 configMapKeyRef:
@@ -204,6 +204,8 @@ spec:
                   name: {{ include "rutineret.fullname" . }}
                   key: REDIS_PASSWORD
                   {{- end }}
+            - name: REDIS_URL
+              value: "redis://default:$(REDIS_PASSWORD)@$(REDIS_HOST):$(REDIS_PORT)/0"
             - name: GOOGLE_OAUTH2_CLIENT_ID
               valueFrom:
                 secretKeyRef:

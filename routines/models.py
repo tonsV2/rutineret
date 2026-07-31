@@ -134,6 +134,30 @@ class Task(models.Model):
         )
 
 
+class ReminderDispatch(models.Model):
+    """Dedup ledger: one row per (task, user, local day) reminder that has been dispatched. Rows are purged after a few days by cleanup_old_reminders."""
+
+    task = models.ForeignKey(
+        Task, on_delete=models.CASCADE, related_name="reminder_dispatches"
+    )
+    user = models.ForeignKey(
+        User, on_delete=models.CASCADE, related_name="reminder_dispatches"
+    )
+    local_date = models.DateField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["task", "user", "local_date"],
+                name="unique_reminder_per_local_day",
+            )
+        ]
+
+    def __str__(self):
+        return f"Reminder for '{self.task.title}' to {self.user.username} on {self.local_date}"
+
+
 class TaskCompletion(models.Model):
     user = models.ForeignKey(
         User, on_delete=models.CASCADE, related_name="task_completions"

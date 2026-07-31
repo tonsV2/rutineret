@@ -17,8 +17,6 @@ spec:
         {{- if .Values.worker.podAnnotations }}
         {{- toYaml .Values.worker.podAnnotations | nindent 8 }}
         {{- end }}
-        seccomp.security.alpha.kubernetes.io/pod: runtime/default
-        apparmor.security.beta.kubernetes.io/container: runtime-default
       labels:
         {{- include "rutineret.labels" . | nindent 8 }}
         component: worker
@@ -76,8 +74,8 @@ spec:
                   name: {{ include "rutineret.fullname" . }}
                   key: POSTGRES_PASSWORD
                   {{- end }}
-            - name: REDIS_URL
-              value: "redis://default:$(REDIS_PASSWORD)@$(REDIS_HOST):$(REDIS_PORT)/0"
+            # REDIS_PASSWORD must be declared before REDIS_URL: Kubernetes only
+            # expands $(VAR) references to variables defined earlier in the list.
             - name: REDIS_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -88,12 +86,23 @@ spec:
                   name: {{ include "rutineret.fullname" . }}
                   key: REDIS_PASSWORD
                   {{- end }}
+            - name: REDIS_URL
+              value: "redis://default:$(REDIS_PASSWORD)@$(REDIS_HOST):$(REDIS_PORT)/0"
+            {{- if or .Values.firebase.serviceAccountJson .Values.firebase.existingSecret }}
+            - name: GOOGLE_APPLICATION_CREDENTIALS
+              value: /etc/firebase/{{ .Values.firebase.secretKey }}
+            {{- end }}
           envFrom:
             - configMapRef:
                 name: {{ include "rutineret.fullname" . }}
           volumeMounts:
             - name: tmpfs
               mountPath: /tmp
+            {{- if or .Values.firebase.serviceAccountJson .Values.firebase.existingSecret }}
+            - name: firebase-credentials
+              mountPath: /etc/firebase
+              readOnly: true
+            {{- end }}
           {{- with .Values.worker.volumeMounts }}
             {{- toYaml . | nindent 12 }}
           {{- end }}
@@ -102,6 +111,14 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: 1Gi
+        {{- if or .Values.firebase.serviceAccountJson .Values.firebase.existingSecret }}
+        - name: firebase-credentials
+          secret:
+            secretName: {{ .Values.firebase.existingSecret | default (include "rutineret.fullname" .) }}
+            items:
+              - key: {{ .Values.firebase.secretKey }}
+                path: {{ .Values.firebase.secretKey }}
+        {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

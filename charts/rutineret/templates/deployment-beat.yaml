@@ -17,8 +17,6 @@ spec:
         {{- if .Values.beat.podAnnotations }}
         {{- toYaml .Values.beat.podAnnotations | nindent 8 }}
         {{- end }}
-        seccomp.security.alpha.kubernetes.io/pod: runtime/default
-        apparmor.security.beta.kubernetes.io/container: runtime-default
       labels:
         {{- include "rutineret.labels" . | nindent 8 }}
         component: beat
@@ -76,8 +74,8 @@ spec:
                   name: {{ include "rutineret.fullname" . }}
                   key: POSTGRES_PASSWORD
                   {{- end }}
-            - name: REDIS_URL
-              value: "redis://default:$(REDIS_PASSWORD)@$(REDIS_HOST):$(REDIS_PORT)/0"
+            # REDIS_PASSWORD must be declared before REDIS_URL: Kubernetes only
+            # expands $(VAR) references to variables defined earlier in the list.
             - name: REDIS_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -88,6 +86,8 @@ spec:
                   name: {{ include "rutineret.fullname" . }}
                   key: REDIS_PASSWORD
                   {{- end }}
+            - name: REDIS_URL
+              value: "redis://default:$(REDIS_PASSWORD)@$(REDIS_HOST):$(REDIS_PORT)/0"
           envFrom:
             - configMapRef:
                 name: {{ include "rutineret.fullname" . }}

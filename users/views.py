@@ -15,8 +15,9 @@ from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.views import TokenObtainPairView
 
-from .models import Role, UserProfile
+from .models import DeviceToken, Role, UserProfile
 from .serializers import (
+    DeviceTokenSerializer,
     LoginSerializer,
     RoleSerializer,
     UserProfileSerializer,
@@ -506,3 +507,42 @@ def google_oauth_mobile(request):
             {"error": f"OAuth callback failed: {str(e)}"},
             status=status.HTTP_500_INTERNAL_SERVER_ERROR,
         )
+
+
+@extend_schema(
+    request=DeviceTokenSerializer,
+    responses={201: DeviceTokenSerializer},
+    description="Register (or refresh) an FCM device token for push notifications",
+    summary="Register Device Token",
+)
+@api_view(["POST"])
+@permission_classes([permissions.IsAuthenticated])
+def register_device(request):
+    serializer = DeviceTokenSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    device, created = DeviceToken.objects.update_or_create(
+        token=serializer.validated_data["token"],
+        defaults={
+            "user": request.user,
+            "platform": serializer.validated_data["platform"],
+            "device_id": serializer.validated_data.get("device_id", ""),
+            "active": True,
+        },
+    )
+    return Response(
+        DeviceTokenSerializer(device).data,
+        status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+    )
+
+
+@extend_schema(
+    description="Deactivate an FCM device token (e.g. on logout). Idempotent.",
+    summary="Unregister Device Token",
+)
+@api_view(["POST"])
+@permission_classes([permissions.IsAuthenticated])
+def unregister_device(request):
+    token = request.data.get("token")
+    if token:
+        DeviceToken.objects.filter(user=request.user, token=token).update(active=False)
+    return Response(status=status.HTTP_204_NO_CONTENT)

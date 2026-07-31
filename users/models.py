@@ -27,6 +27,25 @@ class Role(models.Model):
         return self.name
 
 
+class DeviceToken(models.Model):
+    """FCM registration token for one of a user's devices."""
+
+    PLATFORM_CHOICES = [("android", "Android"), ("ios", "iOS")]
+
+    user = models.ForeignKey(
+        User, on_delete=models.CASCADE, related_name="device_tokens"
+    )
+    token = models.TextField(unique=True)
+    platform = models.CharField(max_length=10, choices=PLATFORM_CHOICES)
+    device_id = models.CharField(max_length=128, blank=True)
+    active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    last_seen_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"{self.user.username} ({self.platform}, {'active' if self.active else 'inactive'})"
+
+
 class UserProfile(models.Model):
     user = models.OneToOneField(User, on_delete=models.CASCADE, related_name="profile")
     bio = models.TextField(blank=True)

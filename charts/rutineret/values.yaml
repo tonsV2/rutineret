@@ -42,6 +42,8 @@ podLabels: {}
 
 podSecurityContext:
   fsGroup: 1000
+  seccompProfile:
+    type: RuntimeDefault
 
 securityContext:
   runAsUser: 1000
@@ -231,6 +233,14 @@ valkeyConnection:
 googleOAuth:
   clientId: ""
   clientSecret: ""
+
+firebase:
+  # FCM service account for push notifications (only the worker uses it).
+  # Provide the JSON inline (helm --set-file firebase.serviceAccountJson=key.json)
+  # or point existingSecret at a secret that contains secretKey.
+  serviceAccountJson: ""
+  existingSecret: ""
+  secretKey: firebase-service-account.json
 
 postgresql:
   managed:

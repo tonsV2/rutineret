@@ -2,7 +2,7 @@ from django.contrib import admin
 from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
 from django.utils.translation import gettext_lazy as _
 
-from .models import Role, User, UserProfile
+from .models import DeviceToken, Role, User, UserProfile
 
 
 @admin.register(User)
@@ -83,3 +83,11 @@ class RoleAdmin(admin.ModelAdmin):
     list_display = ("name", "description", "created_at")
     search_fields = ("name", "description")
     readonly_fields = ("created_at",)
+
+
+@admin.register(DeviceToken)
+class DeviceTokenAdmin(admin.ModelAdmin):
+    list_display = ("user", "platform", "active", "created_at", "last_seen_at")
+    list_filter = ("platform", "active")
+    search_fields = ("user__email", "user__username", "device_id")
+    readonly_fields = ("created_at", "last_seen_at")

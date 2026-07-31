@@ -3,6 +3,12 @@ import os
 
 DEBUG = False
 
+# base.py leaves the console email backend for development; production must
+# actually send mail (SMTP credentials come from the environment).
+EMAIL_BACKEND = "django.core.mail.backends.smtp.EmailBackend"
+
+PUSH_BACKEND = os.environ.get("PUSH_BACKEND", "fcm")
+
 DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.postgresql",

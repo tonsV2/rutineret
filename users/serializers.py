@@ -2,7 +2,7 @@ from django.contrib.auth import authenticate
 from django.contrib.auth.password_validation import validate_password
 from rest_framework import serializers
 
-from .models import Role, User, UserProfile
+from .models import DeviceToken, Role, User, UserProfile
 
 
 class RoleSerializer(serializers.ModelSerializer):
@@ -17,7 +17,6 @@ class UserProfileSerializer(serializers.ModelSerializer):
     role_ids = serializers.ListField(
         child=serializers.IntegerField(), write_only=True, required=False
     )
-
     class Meta:
         model = UserProfile
         fields = [
@@ -187,3 +186,14 @@ class SocialAccountSerializer(serializers.ModelSerializer):
         model = None  # Will be set dynamically
         fields = ["id", "provider", "uid"]
         read_only_fields = ["id", "provider", "uid"]
+
+
+class DeviceTokenSerializer(serializers.ModelSerializer):
+    # Declared explicitly to drop the model's unique validator: registration
+    # is an upsert, so an existing token must not fail validation.
+    token = serializers.CharField()
+
+    class Meta:
+        model = DeviceToken
+        fields = ["id", "token", "platform", "device_id", "active", "created_at"]
+        read_only_fields = ["id", "active", "created_at"]

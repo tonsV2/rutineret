@@ -1,3 +1,27 @@
+# TODO
+
+* valkeyConnection.password: changeme
+* valkey.auth.aclUsers.default.password: changeme
+* Note in values.yaml: # Note: no-new-privileges is set via container's security-opt annotation below
+
+## Summary of Changes
+
+1. Dynamic env vars helper (_helpers.tpl):
+- Added rutineret.env template helper for generating env vars from values.yaml
+2. Separate volume configs (values.yaml):
+- Added volumeMounts: [] to both api and worker sections
+3. Enhanced security (values.yaml):
+- Added seccompProfile and seLinuxOptions to securityContext
+- Added pod annotations for security profiles in all deployment templates
+4. Tmpfs support (all deployment templates):
+- Added tmpfs volumes (/tmp) with 1Gi memory limit to api, worker, and beat deployments
+- Added volumeMounts for tmpfs in all containers
+5. Dynamic env configmap (new configmap-env.yaml):
+- Created new template that generates a ConfigMap from .Values.env
+- Updated all deployments to reference this configmap
+  Note: The health check in rutineret's docker-compose was already present, so no change was needed there.
+
+
 # Rutineret Django API
 
 Django REST API with JWT authentication and role-based access control.

@@ -74,7 +74,9 @@ ROOT_URLCONF = "api.urls"
 TEMPLATES = [
     {
         "BACKEND": "django.template.backends.django.DjangoTemplates",
-        "DIRS": [BASE_DIR / "templates"],
+        # BASE_DIR is the api/ package dir (settings are two levels deep), so the
+        # project-root templates/ dir is one level up from it.
+        "DIRS": [BASE_DIR.parent / "templates"],
         "APP_DIRS": True,
         "OPTIONS": {
             "context_processors": [
@@ -275,3 +277,8 @@ EMAIL_USE_TLS = os.environ.get("EMAIL_USE_TLS", True)
 EMAIL_HOST_USER = os.environ.get("EMAIL_HOST_USER", "")
 EMAIL_HOST_PASSWORD = os.environ.get("EMAIL_HOST_PASSWORD", "")
 DEFAULT_FROM_EMAIL = os.environ.get("DEFAULT_FROM_EMAIL", "noreply@rutineret.com")
+
+# Push notification configuration
+# "console" prints payloads (no Firebase project needed); "fcm" sends via
+# firebase-admin using GOOGLE_APPLICATION_CREDENTIALS.
+PUSH_BACKEND = os.environ.get("PUSH_BACKEND", "console")
