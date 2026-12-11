@@ -1,9 +1,14 @@
+import importlib
+from datetime import UTC, datetime
+from unittest import mock
+
+from django.apps import apps
 from django.contrib.auth import get_user_model
 from django.urls import reverse
 from rest_framework import status
 from rest_framework.test import APITestCase
 
-from users.models import Role
+from users.models import Role, UserProfile
 
 User = get_user_model()
 
@@ -103,7 +108,9 @@ class TimezoneTestCase(APITestCase):
 
     def register_device(self, **extra):
         url = reverse("users:register_device")
-        return self.client.post(url, {"token": "fcm-token", "platform": "android", **extra})
+        return self.client.post(
+            url, {"token": "fcm-token", "platform": "android", **extra}
+        )
 
     def test_device_registration_sets_timezone_automatically(self):
         response = self.register_device(timezone="Europe/Copenhagen")
@@ -165,6 +172,52 @@ class TimezoneTestCase(APITestCase):
         response = self.client.patch(url, {"timezone": "Not/AZone"})
 
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_profile_timezone_is_stored_canonically(self):
+        url = reverse("users:profile")
+        response = self.client.patch(url, {"timezone": "europe/copenhagen"})
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.profile.refresh_from_db()
+        self.assertEqual(self.profile.timezone, "Europe/Copenhagen")
+
+        # 2026-06-15 22:30 UTC is 2026-06-16 00:30 in Copenhagen (CEST).
+        now = datetime(2026, 6, 15, 22, 30, tzinfo=UTC)
+        with mock.patch("django.utils.timezone.now", return_value=now):
+            today = self.client.get("/api/routines/today/")
+        self.assertEqual(today.data["date"], "2026-06-16")
+
+    def test_device_timezone_is_stored_canonically(self):
+        response = self.register_device(timezone="EUROPE/COPENHAGEN")
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.profile.refresh_from_db()
+        self.assertEqual(self.profile.timezone, "Europe/Copenhagen")
+
+    def test_migration_canonicalizes_case_only_differences(self):
+        migration = importlib.import_module(
+            "users.migrations.0005_canonicalize_profile_timezones"
+        )
+        values = {
+            "lower": ("europe/copenhagen", "Europe/Copenhagen"),
+            "upper": ("AMERICA/NEW_YORK", "America/New_York"),
+            "valid": ("Asia/Tokyo", "Asia/Tokyo"),
+            "unknown": ("Not/AZone", "Not/AZone"),
+            "empty": ("", ""),
+        }
+        users = {}
+        for key, (stored, _) in values.items():
+            user = User.objects.create_user(
+                username=f"tz-{key}", email=f"tz-{key}@example.com", password="pw"
+            )
+            UserProfile.objects.filter(user=user).update(timezone=stored)
+            users[key] = user
+
+        migration.canonicalize(apps, None)
+
+        for key, (_, expected) in values.items():
+            profile = UserProfile.objects.get(user=users[key])
+            self.assertEqual(profile.timezone, expected, key)
 
 
 class RoleTestCase(APITestCase):

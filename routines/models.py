@@ -1,12 +1,75 @@
 import calendar
-from datetime import date, datetime
+import logging
+from datetime import UTC, date, datetime, time, timedelta
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-import pytz
 from django.contrib.auth import get_user_model
 from django.db import models
+from django.db.models import Count, Exists, OuterRef, Subquery
+from django.db.models.functions import Coalesce
 from django.utils import timezone
 
 User = get_user_model()
+logger = logging.getLogger(__name__)
+
+
+def user_timezone(user) -> ZoneInfo:
+    """Return the user's profile timezone, or UTC if it is missing or unknown.
+
+    A user without a profile raises RelatedObjectDoesNotExist, which is an
+    AttributeError, so it falls back to UTC as well.
+    """
+    name = getattr(getattr(user, "profile", None), "timezone", None)
+    try:
+        return ZoneInfo(name)
+    except (TypeError, ValueError, ZoneInfoNotFoundError):
+        if name:
+            logger.warning("Unknown timezone %r for user %s; using UTC", name, user.pk)
+        return ZoneInfo("UTC")
+
+
+def user_local_today(user) -> date:
+    """Return today's date in the user's profile timezone (UTC if unknown)."""
+    return timezone.now().astimezone(user_timezone(user)).date()
+
+
+def local_day_bounds(user, day: date) -> tuple[datetime, datetime]:
+    """Return the half-open UTC range [start, end) of ``day`` in the user's zone.
+
+    Local midnight is taken with fold=0: where midnight occurs twice (a fall-back
+    at midnight) that is its first occurrence, and where midnight is skipped (a
+    spring-forward at midnight) it maps to the instant the day actually starts.
+    """
+    tz = user_timezone(user)
+
+    def midnight_utc(d):
+        return datetime.combine(d, time.min, tzinfo=tz).astimezone(UTC)
+
+    return midnight_utc(day), midnight_utc(day + timedelta(days=1))
+
+
+def annotate_task_status(queryset, user, day: date):
+    """Annotate tasks with completion status on ``day`` and total completions.
+
+    TaskSerializer reads ``completed_on_day`` and ``completions_total`` when
+    present, so list endpoints need no query per task.
+    """
+    start, end = local_day_bounds(user, day)
+    completions = TaskCompletion.objects.filter(task=OuterRef("pk"))
+    return queryset.annotate(
+        completed_on_day=Exists(
+            completions.filter(user=user, completed_at__gte=start, completed_at__lt=end)
+        ),
+        completions_total=Coalesce(
+            Subquery(
+                completions.order_by()
+                .values("task")
+                .annotate(n=Count("pk"))
+                .values("n")
+            ),
+            0,
+        ),
+    )
 
 
 class Routine(models.Model):
@@ -107,21 +170,12 @@ class Task(models.Model):
         if target_date is None:
             target_date = date.today()
 
-        try:
-            user_tz = pytz.timezone(user.profile.timezone)
-        except (AttributeError, pytz.UnknownTimeZoneError):
-            user_tz = pytz.UTC
-
-        start_of_day_local = datetime.combine(target_date, datetime.min.time())
-        end_of_day_local = datetime.combine(target_date, datetime.max.time())
-
-        start_of_day_utc = user_tz.localize(start_of_day_local).astimezone(pytz.UTC)
-        end_of_day_utc = user_tz.localize(end_of_day_local).astimezone(pytz.UTC)
+        start, end = local_day_bounds(user, target_date)
 
         return self.completions.filter(
             user=user,
-            completed_at__gte=start_of_day_utc,
-            completed_at__lte=end_of_day_utc,
+            completed_at__gte=start,
+            completed_at__lt=end,
         ).exists()
 
     @classmethod

@@ -2,9 +2,33 @@ from datetime import date
 
 from django.db import models
 from django.utils import timezone
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
-from .models import Routine, Task, TaskCompletion
+from .models import Routine, Task, TaskCompletion, user_local_today
+
+
+# Resolves the request user and the date that "today" means for them. The views
+# put ``target_date`` in the context (from ``?date=`` or the user's local date).
+# Without it, the request user's local date is used, or the server date when
+# there is no authenticated request user (admin, Celery, shell); that fallback is
+# computed once and cached in the shared root context. A comment rather than a
+# docstring, since drf-spectacular would publish a docstring in the schema.
+class LocalDateContextMixin:
+    def _user(self):
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+        return user if user is not None and user.is_authenticated else None
+
+    def _target_date(self):
+        context = self.context  # the root serializer's context dict
+        target = context.get("target_date")
+        if target is None:
+            user = self._user()
+            target = user_local_today(user) if user else date.today()
+            context["target_date"] = target
+        return target
 
 
 class TaskCompletionSerializer(serializers.ModelSerializer):
@@ -17,10 +41,10 @@ class TaskCompletionSerializer(serializers.ModelSerializer):
         read_only_fields = ["id", "user", "completed_at"]
 
 
-class TaskSerializer(serializers.ModelSerializer):
+class TaskSerializer(LocalDateContextMixin, serializers.ModelSerializer):
     routine_name = serializers.CharField(source="routine.name", read_only=True)
-    is_due_today = serializers.BooleanField(read_only=True)
-    is_completed_today = serializers.BooleanField(read_only=True)
+    is_due_today = serializers.SerializerMethodField()
+    is_completed_today = serializers.SerializerMethodField()
     completions_count = serializers.SerializerMethodField()
 
     class Meta:
@@ -45,8 +69,26 @@ class TaskSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ["id", "routine", "created_at", "updated_at"]
 
+    @extend_schema_field(OpenApiTypes.BOOL)
+    def get_is_due_today(self, obj):
+        return obj.is_due_today(self._target_date())
+
+    @extend_schema_field(OpenApiTypes.BOOL)
+    def get_is_completed_today(self, obj):
+        user = self._user()
+        if user is None:
+            return False
+        # Annotated by the views (annotate_task_status) for the same user and date.
+        annotated = getattr(obj, "completed_on_day", None)
+        if annotated is not None:
+            return annotated
+        return obj.is_completed_today(user, self._target_date())
+
     def get_completions_count(self, obj):
         """Get total number of completions for this task."""
+        annotated = getattr(obj, "completions_total", None)
+        if annotated is not None:
+            return annotated
         return obj.completions.count()
 
     def validate_recurrence_metadata(self, value):
@@ -119,7 +161,7 @@ class TaskSerializer(serializers.ModelSerializer):
         return super().create(validated_data)
 
 
-class RoutineSerializer(serializers.ModelSerializer):
+class RoutineSerializer(LocalDateContextMixin, serializers.ModelSerializer):
     user = serializers.StringRelatedField(read_only=True)
     tasks = TaskSerializer(many=True, read_only=True)
     tasks_count = serializers.SerializerMethodField()
@@ -146,7 +188,7 @@ class RoutineSerializer(serializers.ModelSerializer):
 
     def get_due_today_count(self, obj):
         """Get number of tasks due today for this routine."""
-        today = date.today()
+        today = self._target_date()
         due_count = 0
         for task in obj.tasks.all():
             if task.is_due_today(today):
@@ -206,22 +248,6 @@ class TodayRoutineSerializer(serializers.Serializer):
         if value and value > date.today():
             raise serializers.ValidationError("Date cannot be in the future")
         return value
-
-    def to_representation(self, instance):
-        """Add computed fields to each task."""
-        ret = super().to_representation(instance)
-
-        target_date = self.context.get("target_date")
-        request = self.context.get("request")
-
-        if target_date and request:
-            for task_data, task_obj in zip(ret["tasks"], instance["tasks"]):
-                task_data["is_due_today"] = True
-                task_data["is_completed_today"] = task_obj.is_completed_today(
-                    request.user, target_date
-                )
-
-        return ret
 
 
 class TaskCompletionListSerializer(serializers.ModelSerializer):
