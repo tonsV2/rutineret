@@ -1,11 +1,18 @@
 from datetime import datetime
 
 from django.db import transaction
+from django.db.models import Prefetch
 from django.utils import timezone
 from drf_spectacular.types import OpenApiTypes
-from drf_spectacular.utils import OpenApiParameter, OpenApiResponse, extend_schema
+from drf_spectacular.utils import (
+    OpenApiParameter,
+    OpenApiResponse,
+    extend_schema,
+    extend_schema_view,
+)
 from rest_framework import permissions, status
 from rest_framework.decorators import api_view, permission_classes
+from rest_framework.exceptions import APIException
 from rest_framework.generics import (
     ListAPIView,
     RetrieveUpdateDestroyAPIView,
@@ -13,7 +20,13 @@ from rest_framework.generics import (
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from .models import Routine, Task, TaskCompletion, user_local_today
+from .models import (
+    Routine,
+    Task,
+    TaskCompletion,
+    annotate_task_status,
+    user_local_today,
+)
 from .serializers import (
     RoutineSerializer,
     TaskCompleteSerializer,
@@ -24,18 +37,74 @@ from .serializers import (
 )
 
 
+class InvalidDateParameter(APIException):
+    status_code = status.HTTP_400_BAD_REQUEST
+    default_detail = {"error": "Invalid date format. Use YYYY-MM-DD"}
+    default_code = "invalid_date"
+
+
+def request_target_date(request):
+    """The date "today" means for this request, computed once per request.
+
+    ``?date=YYYY-MM-DD`` (the client's local date) wins; otherwise the date in
+    the user's profile timezone. A malformed date raises a 400.
+    """
+    cached = getattr(request, "_routines_target_date", None)
+    if cached is not None:
+        return cached
+    date_param = request.query_params.get("date")
+    if date_param:
+        try:
+            target_date = datetime.strptime(date_param, "%Y-%m-%d").date()
+        except ValueError:
+            raise InvalidDateParameter() from None
+    else:
+        target_date = user_local_today(request.user)
+    request._routines_target_date = target_date
+    return target_date
+
+
+def status_context(request):
+    return {"request": request, "target_date": request_target_date(request)}
+
+
+def annotated_tasks(request, queryset=None):
+    if queryset is None:
+        queryset = Task.objects.all()
+    return annotate_task_status(queryset, request.user, request_target_date(request))
+
+
+def routines_with_tasks(request):
+    return (
+        Routine.objects.filter(user=request.user)
+        .select_related("user")
+        .prefetch_related(Prefetch("tasks", queryset=annotated_tasks(request)))
+    )
+
+
+DATE_PARAMETER = OpenApiParameter(
+    name="date",
+    type=OpenApiTypes.DATE,
+    location=OpenApiParameter.QUERY,
+    description=(
+        "Date that due and completion status refer to (YYYY-MM-DD, the "
+        "client's local date; defaults to today in the user's timezone)"
+    ),
+)
+
+
 class RoutineListCreateView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     @extend_schema(
+        parameters=[DATE_PARAMETER],
         responses={200: RoutineSerializer(many=True)},
         summary="List User's Routines",
         description="Get all routines for the authenticated user",
     )
     def get(self, request):
-        routines = Routine.objects.filter(user=request.user).prefetch_related("tasks")
         serializer = RoutineSerializer(
-            routines, many=True, context={"request": request}
+            routines_with_tasks(request), many=True, context=status_context(request)
         )
         return Response(serializer.data)
 
@@ -46,19 +115,25 @@ class RoutineListCreateView(APIView):
         description="Create a new routine for the authenticated user",
     )
     def post(self, request):
-        serializer = RoutineSerializer(data=request.data, context={"request": request})
+        serializer = RoutineSerializer(
+            data=request.data, context=status_context(request)
+        )
         if serializer.is_valid():
             serializer.save(user=request.user)
             return Response(serializer.data, status=status.HTTP_201_CREATED)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
 
+@extend_schema_view(get=extend_schema(parameters=[DATE_PARAMETER]))
 class RoutineDetailView(RetrieveUpdateDestroyAPIView):
     serializer_class = RoutineSerializer
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
-        return Routine.objects.filter(user=self.request.user).prefetch_related("tasks")
+        return routines_with_tasks(self.request)
+
+    def get_serializer_context(self):
+        return {**super().get_serializer_context(), **status_context(self.request)}
 
     def perform_update(self, serializer):
         serializer.save(user=self.request.user)
@@ -68,13 +143,19 @@ class TaskListCreateView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     @extend_schema(
+        parameters=[DATE_PARAMETER],
         responses={200: TaskSerializer(many=True)},
         summary="List Tasks in Routine",
         description="Get all tasks for a specific routine",
     )
     def get(self, request, routine_id):
-        tasks = Task.objects.filter(routine_id=routine_id, routine__user=request.user)
-        serializer = TaskSerializer(tasks, many=True, context={"request": request})
+        tasks = annotated_tasks(
+            request,
+            Task.objects.filter(
+                routine_id=routine_id, routine__user=request.user
+            ).select_related("routine"),
+        )
+        serializer = TaskSerializer(tasks, many=True, context=status_context(request))
         return Response(serializer.data)
 
     @extend_schema(
@@ -91,19 +172,28 @@ class TaskListCreateView(APIView):
                 {"error": "Routine not found"}, status=status.HTTP_404_NOT_FOUND
             )
 
-        serializer = TaskSerializer(data=request.data, context={"request": request})
+        serializer = TaskSerializer(data=request.data, context=status_context(request))
         if serializer.is_valid():
             serializer.save(routine=routine)
             return Response(serializer.data, status=status.HTTP_201_CREATED)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
 
+@extend_schema_view(get=extend_schema(parameters=[DATE_PARAMETER]))
 class TaskDetailView(RetrieveUpdateDestroyAPIView):
     serializer_class = TaskSerializer
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
-        return Task.objects.filter(routine__user=self.request.user)
+        return annotated_tasks(
+            self.request,
+            Task.objects.filter(routine__user=self.request.user).select_related(
+                "routine"
+            ),
+        )
+
+    def get_serializer_context(self):
+        return {**super().get_serializer_context(), **status_context(self.request)}
 
 
 class TaskCompleteView(APIView):
@@ -243,29 +333,20 @@ class TaskReorderView(APIView):
 @api_view(["GET"])
 @permission_classes([permissions.IsAuthenticated])
 def today_routine(request):
-    date_param = request.query_params.get("date")
-    if date_param:
-        try:
-            target_date = datetime.strptime(date_param, "%Y-%m-%d").date()
-        except ValueError:
-            return Response(
-                {"error": "Invalid date format. Use YYYY-MM-DD"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-    else:
-        target_date = user_local_today(request.user)
+    target_date = request_target_date(request)
 
-    all_tasks = (
+    all_tasks = annotated_tasks(
+        request,
         Task.objects.filter(routine__user=request.user)
         .select_related("routine")
-        .order_by("order", "created_at")
+        .order_by("order", "created_at"),
     )
 
     due_tasks = [task for task in all_tasks if task.is_due_today(target_date)]
 
     serializer = TodayRoutineSerializer(
         {"date": target_date, "tasks": due_tasks},
-        context={"request": request, "target_date": target_date},
+        context=status_context(request),
     )
 
     return Response(serializer.data)

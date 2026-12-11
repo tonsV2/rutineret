@@ -9,10 +9,11 @@ from rest_framework import serializers
 from .models import Routine, Task, TaskCompletion, user_local_today
 
 
-# Resolves the request user and the date that "today" means for them. The view
-# may pin the date with ``target_date`` in the context (the Today endpoint does);
-# otherwise it is the request user's local date. Without an authenticated request
-# user (admin, Celery, shell) the server date is used. A comment rather than a
+# Resolves the request user and the date that "today" means for them. The views
+# put ``target_date`` in the context (from ``?date=`` or the user's local date).
+# Without it, the request user's local date is used, or the server date when
+# there is no authenticated request user (admin, Celery, shell); that fallback is
+# computed once and cached in the shared root context. A comment rather than a
 # docstring, since drf-spectacular would publish a docstring in the schema.
 class LocalDateContextMixin:
     def _user(self):
@@ -21,11 +22,13 @@ class LocalDateContextMixin:
         return user if user is not None and user.is_authenticated else None
 
     def _target_date(self):
-        target = self.context.get("target_date")
-        if target is not None:
-            return target
-        user = self._user()
-        return user_local_today(user) if user else date.today()
+        context = self.context  # the root serializer's context dict
+        target = context.get("target_date")
+        if target is None:
+            user = self._user()
+            target = user_local_today(user) if user else date.today()
+            context["target_date"] = target
+        return target
 
 
 class TaskCompletionSerializer(serializers.ModelSerializer):
@@ -75,10 +78,17 @@ class TaskSerializer(LocalDateContextMixin, serializers.ModelSerializer):
         user = self._user()
         if user is None:
             return False
+        # Annotated by the views (annotate_task_status) for the same user and date.
+        annotated = getattr(obj, "completed_on_day", None)
+        if annotated is not None:
+            return annotated
         return obj.is_completed_today(user, self._target_date())
 
     def get_completions_count(self, obj):
         """Get total number of completions for this task."""
+        annotated = getattr(obj, "completions_total", None)
+        if annotated is not None:
+            return annotated
         return obj.completions.count()
 
     def validate_recurrence_metadata(self, value):

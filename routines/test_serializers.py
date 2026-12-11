@@ -4,7 +4,9 @@ from datetime import UTC, date, datetime
 from unittest import mock
 
 from django.contrib.auth import get_user_model
+from django.db import connection
 from django.test import TestCase
+from django.test.utils import CaptureQueriesContext
 from rest_framework import status
 from rest_framework.test import APITestCase
 
@@ -288,3 +290,158 @@ class UserLocalTodayTests(TestCase):
         user = User.objects.get(pk=self.user.pk)
         with frozen_now(utc(2026, 6, 15, 20, 0)):
             self.assertEqual(user_local_today(user), date(2026, 6, 15))
+
+
+class DateParameterTests(TaskStatusTestBase):
+    """All status endpoints accept the client's local date as ``?date=``."""
+
+    def urls(self):
+        return [
+            "/api/routines/today/",
+            "/api/routines/routines/",
+            f"/api/routines/routines/{self.routine.id}/",
+            f"/api/routines/routines/{self.routine.id}/tasks/",
+            f"/api/routines/tasks/{self.task.id}/",
+        ]
+
+    def test_new_york_client_date_agrees_across_endpoints(self):
+        # A New York user whose profile timezone was left at the default UTC.
+        # They complete the task at 10:00 EST on 2026-12-10 and look again at
+        # 20:00 EST, which is already 2026-12-11 in UTC.
+        self.complete(utc(2026, 12, 10, 15, 0))
+        with frozen_now(utc(2026, 12, 11, 1, 0)):
+            today = self.client.get("/api/routines/today/?date=2026-12-10")
+            detail = self.client.get(
+                f"/api/routines/routines/{self.routine.id}/?date=2026-12-10"
+            )
+            routine_list = self.client.get("/api/routines/routines/?date=2026-12-10")
+            task_list = self.client.get(
+                f"/api/routines/routines/{self.routine.id}/tasks/?date=2026-12-10"
+            )
+            task_detail = self.client.get(
+                f"/api/routines/tasks/{self.task.id}/?date=2026-12-10"
+            )
+            without_date = self.client.get(f"/api/routines/routines/{self.routine.id}/")
+
+        self.assertIs(today.data["tasks"][0]["is_completed_today"], True)
+        self.assertIs(detail.data["tasks"][0]["is_completed_today"], True)
+        self.assertIs(routine_list.data[0]["tasks"][0]["is_completed_today"], True)
+        self.assertIs(task_list.data[0]["is_completed_today"], True)
+        self.assertIs(task_detail.data["is_completed_today"], True)
+        # Without the parameter the profile timezone (UTC) decides: 2026-12-11.
+        self.assertIs(without_date.data["tasks"][0]["is_completed_today"], False)
+
+    def test_date_drives_due_status_and_count(self):
+        self.task.recurrence_type = "weekly"
+        self.task.recurrence_metadata = {"weekdays": [0]}  # Monday
+        self.task.save()
+        monday = self.client.get("/api/routines/routines/?date=2026-06-15")
+        tuesday = self.client.get("/api/routines/routines/?date=2026-06-16")
+        self.assertEqual(monday.data[0]["due_today_count"], 1)
+        self.assertIs(monday.data[0]["tasks"][0]["is_due_today"], True)
+        self.assertEqual(tuesday.data[0]["due_today_count"], 0)
+        self.assertIs(tuesday.data[0]["tasks"][0]["is_due_today"], False)
+
+    def test_malformed_date_is_rejected_everywhere(self):
+        for url in self.urls():
+            response = self.client.get(f"{url}?date=15-06-2026")
+            self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, url)
+            self.assertEqual(
+                response.json(), {"error": "Invalid date format. Use YYYY-MM-DD"}
+            )
+
+    def test_target_date_is_computed_once_per_request(self):
+        for i in range(4):
+            Task.objects.create(
+                routine=self.routine, title=f"Extra {i}", recurrence_type="daily"
+            )
+        for url in self.urls():
+            with mock.patch(
+                "routines.views.user_local_today", wraps=user_local_today
+            ) as spy:
+                response = self.client.get(url)
+            self.assertEqual(response.status_code, status.HTTP_200_OK, url)
+            self.assertEqual(spy.call_count, 1, url)
+
+
+class QueryCountTests(APITestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username="queries", password="pw")
+        self.client.force_authenticate(user=self.user)
+
+    def make_routines(self, tasks_per_routine):
+        Routine.objects.all().delete()
+        routines = []
+        for r in range(3):
+            routine = Routine.objects.create(user=self.user, name=f"Routine {r}")
+            for t in range(tasks_per_routine):
+                task = Task.objects.create(
+                    routine=routine, title=f"Task {t}", recurrence_type="daily"
+                )
+                TaskCompletion.objects.create(user=self.user, task=task)
+            routines.append(routine)
+        return routines
+
+    def count_queries(self, url_for):
+        routines = self.make_routines(2)
+        with CaptureQueriesContext(connection) as small:
+            self.assertEqual(self.client.get(url_for(routines)).status_code, 200)
+        routines = self.make_routines(6)
+        with CaptureQueriesContext(connection) as large:
+            response = self.client.get(url_for(routines))
+        self.assertEqual(response.status_code, 200)
+        return len(small.captured_queries), len(large.captured_queries), response
+
+    def test_routine_list_query_count_does_not_grow_with_tasks(self):
+        small, large, response = self.count_queries(
+            lambda routines: "/api/routines/routines/"
+        )
+        self.assertEqual(small, large)
+        task = response.data[0]["tasks"][0]
+        self.assertIs(task["is_completed_today"], True)
+        self.assertEqual(task["completions_count"], 1)
+        self.assertEqual(response.data[0]["tasks_count"], 6)
+
+    def test_routine_detail_query_count_does_not_grow_with_tasks(self):
+        small, large, _ = self.count_queries(
+            lambda routines: f"/api/routines/routines/{routines[0].id}/"
+        )
+        self.assertEqual(small, large)
+
+    def test_task_list_query_count_does_not_grow_with_tasks(self):
+        small, large, _ = self.count_queries(
+            lambda routines: f"/api/routines/routines/{routines[0].id}/tasks/"
+        )
+        self.assertEqual(small, large)
+
+    def test_today_query_count_does_not_grow_with_tasks(self):
+        small, large, response = self.count_queries(
+            lambda routines: "/api/routines/today/"
+        )
+        self.assertEqual(small, large)
+        self.assertEqual(len(response.data["tasks"]), 18)
+        self.assertTrue(all(t["is_completed_today"] for t in response.data["tasks"]))
+
+
+class ProfileEdgeCaseTests(TaskStatusTestBase):
+    def test_odd_timezones_do_not_fail(self):
+        for tz in ["", "Not/AZone", "utc", "EST5EDT", "Etc/GMT+12"]:
+            UserProfile.objects.filter(user=self.user).update(timezone=tz)
+            self.client.force_authenticate(user=User.objects.get(pk=self.user.pk))
+            for url in ["/api/routines/routines/", "/api/routines/today/"]:
+                self.assertEqual(self.client.get(url).status_code, 200, (tz, url))
+
+    def test_user_without_profile(self):
+        UserProfile.objects.filter(user=self.user).delete()
+        self.client.force_authenticate(user=User.objects.get(pk=self.user.pk))
+        for url in ["/api/routines/routines/", "/api/routines/today/"]:
+            self.assertEqual(self.client.get(url).status_code, 200, url)
+
+    def test_anonymous_is_rejected(self):
+        self.client.force_authenticate(user=None)
+        for url in [
+            "/api/routines/routines/",
+            f"/api/routines/tasks/{self.task.id}/",
+            "/api/routines/today/?date=bad",
+        ]:
+            self.assertEqual(self.client.get(url).status_code, 401, url)
