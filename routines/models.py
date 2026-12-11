@@ -1,4 +1,5 @@
 import calendar
+import logging
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -9,6 +10,7 @@ from django.db.models.functions import Coalesce
 from django.utils import timezone
 
 User = get_user_model()
+logger = logging.getLogger(__name__)
 
 
 def user_timezone(user) -> ZoneInfo:
@@ -17,9 +19,12 @@ def user_timezone(user) -> ZoneInfo:
     A user without a profile raises RelatedObjectDoesNotExist, which is an
     AttributeError, so it falls back to UTC as well.
     """
+    name = getattr(getattr(user, "profile", None), "timezone", None)
     try:
-        return ZoneInfo(user.profile.timezone)
-    except (AttributeError, TypeError, ValueError, ZoneInfoNotFoundError):
+        return ZoneInfo(name)
+    except (TypeError, ValueError, ZoneInfoNotFoundError):
+        if name:
+            logger.warning("Unknown timezone %r for user %s; using UTC", name, user.pk)
         return ZoneInfo("UTC")
 
 

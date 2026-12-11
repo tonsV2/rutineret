@@ -23,6 +23,7 @@ dependencies = [
     "gunicorn>=24.0.0",
     "uvicorn[standard]>=0.34.0",
     "firebase-admin>=7.5.0",
+    "tzdata>=2025.3",
 ]
 
 [project.optional-dependencies]

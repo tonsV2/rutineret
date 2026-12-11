@@ -283,7 +283,16 @@ class UserLocalTodayTests(TestCase):
         self.user.profile.timezone = "Not/AZone"
         self.user.profile.save()
         with frozen_now(utc(2026, 6, 15, 20, 0)):
-            self.assertEqual(user_local_today(self.user), date(2026, 6, 15))
+            with self.assertLogs("routines.models", level="WARNING") as logs:
+                self.assertEqual(user_local_today(self.user), date(2026, 6, 15))
+        self.assertIn("Not/AZone", logs.output[0])
+
+    def test_empty_timezone_falls_back_to_utc_silently(self):
+        self.user.profile.timezone = ""
+        self.user.profile.save()
+        with frozen_now(utc(2026, 6, 15, 20, 0)):
+            with self.assertNoLogs("routines.models", level="WARNING"):
+                self.assertEqual(user_local_today(self.user), date(2026, 6, 15))
 
     def test_user_without_profile_falls_back_to_utc(self):
         UserProfile.objects.filter(user=self.user).delete()
