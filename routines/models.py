@@ -9,6 +9,19 @@ from django.utils import timezone
 User = get_user_model()
 
 
+def user_local_today(user) -> date:
+    """Return today's date in the user's profile timezone (UTC if unknown).
+
+    A user without a profile raises RelatedObjectDoesNotExist, which is an
+    AttributeError, so it falls back to UTC as well.
+    """
+    try:
+        tz = pytz.timezone(user.profile.timezone)
+    except (AttributeError, pytz.UnknownTimeZoneError):
+        tz = pytz.UTC
+    return timezone.now().astimezone(tz).date()
+
+
 class Routine(models.Model):
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="routines")
     name = models.CharField(max_length=200)

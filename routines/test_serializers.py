@@ -1,0 +1,290 @@
+"""Tests for per-user, per-local-date task status in routine and task responses."""
+
+from datetime import UTC, date, datetime
+from unittest import mock
+
+from django.contrib.auth import get_user_model
+from django.test import TestCase
+from rest_framework import status
+from rest_framework.test import APITestCase
+
+from users.models import UserProfile
+
+from .models import Routine, Task, TaskCompletion, user_local_today
+from .serializers import RoutineSerializer, TaskSerializer
+
+User = get_user_model()
+
+
+def utc(*args):
+    return datetime(*args, tzinfo=UTC)
+
+
+def frozen_now(instant):
+    return mock.patch("django.utils.timezone.now", return_value=instant)
+
+
+class TaskStatusTestBase(APITestCase):
+    tz_name = "UTC"
+
+    def setUp(self):
+        self.user = User.objects.create_user(username="statususer", password="pw")
+        self.user.profile.timezone = self.tz_name
+        self.user.profile.save()
+        self.client.force_authenticate(user=self.user)
+        self.routine = Routine.objects.create(user=self.user, name="Morning")
+        self.task = Task.objects.create(
+            routine=self.routine, title="Stretch", recurrence_type="daily"
+        )
+
+    def complete(self, at):
+        return TaskCompletion.objects.create(
+            user=self.user, task=self.task, completed_at=at
+        )
+
+    def statuses(self):
+        """is_completed_today of self.task as reported by each endpoint."""
+        routine_list = self.client.get("/api/routines/routines/")
+        routine_detail = self.client.get(f"/api/routines/routines/{self.routine.id}/")
+        task_list = self.client.get(f"/api/routines/routines/{self.routine.id}/tasks/")
+        task_detail = self.client.get(f"/api/routines/tasks/{self.task.id}/")
+        for response in (routine_list, routine_detail, task_list, task_detail):
+            self.assertEqual(response.status_code, status.HTTP_200_OK)
+        return {
+            "routine_list": routine_list.data[0]["tasks"][0]["is_completed_today"],
+            "routine_detail": routine_detail.data["tasks"][0]["is_completed_today"],
+            "task_list": task_list.data[0]["is_completed_today"],
+            "task_detail": task_detail.data["is_completed_today"],
+        }
+
+    def assert_all(self, expected):
+        self.assertEqual(
+            self.statuses(),
+            dict.fromkeys(
+                ["routine_list", "routine_detail", "task_list", "task_detail"],
+                expected,
+            ),
+        )
+
+
+class CompletedTodayEndpointTests(TaskStatusTestBase):
+    def test_uncompleted_then_completed(self):
+        self.assert_all(False)
+
+        response = self.client.post(f"/api/routines/tasks/{self.task.id}/complete/")
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+
+        self.assert_all(True)
+
+    def test_completion_yesterday_is_not_today(self):
+        now = utc(2026, 6, 15, 12, 0)
+        self.complete(utc(2026, 6, 14, 12, 0))
+        with frozen_now(now):
+            self.assert_all(False)
+
+    def test_created_task_reports_not_completed(self):
+        response = self.client.post(
+            f"/api/routines/routines/{self.routine.id}/tasks/",
+            {"title": "New", "recurrence_type": "daily"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertIs(response.data["is_completed_today"], False)
+        self.assertIs(response.data["is_due_today"], True)
+
+
+class UtcPlus14Tests(TaskStatusTestBase):
+    """Pacific/Kiritimati is UTC+14, so its local date is often a day ahead."""
+
+    tz_name = "Pacific/Kiritimati"
+    # 2026-06-15 20:00 UTC is Tuesday 2026-06-16 10:00 local.
+    now = utc(2026, 6, 15, 20, 0)
+
+    def test_completion_at_local_morning_counts_as_today(self):
+        # Local 2026-06-16 08:00, which is still 2026-06-15 in UTC.
+        self.complete(utc(2026, 6, 15, 18, 0))
+        with frozen_now(self.now):
+            self.assert_all(True)
+
+    def test_completion_on_previous_local_day_does_not_count(self):
+        # Local 2026-06-15 23:00, the same UTC date as now but yesterday locally.
+        self.complete(utc(2026, 6, 15, 9, 0))
+        with frozen_now(self.now):
+            self.assert_all(False)
+
+    def test_due_today_follows_local_date(self):
+        self.task.recurrence_type = "weekly"
+        self.task.recurrence_metadata = {"weekdays": [1]}  # Tuesday
+        self.task.save()
+        Task.objects.create(
+            routine=self.routine,
+            title="Monday only",
+            recurrence_type="weekly",
+            recurrence_metadata={"weekdays": [0]},
+        )
+
+        with frozen_now(self.now):
+            routine_list = self.client.get("/api/routines/routines/")
+            routine_detail = self.client.get(
+                f"/api/routines/routines/{self.routine.id}/"
+            )
+            task_detail = self.client.get(f"/api/routines/tasks/{self.task.id}/")
+            today = self.client.get("/api/routines/today/")
+
+        self.assertEqual(routine_list.data[0]["due_today_count"], 1)
+        self.assertEqual(routine_detail.data["due_today_count"], 1)
+        by_title = {t["title"]: t for t in routine_detail.data["tasks"]}
+        self.assertIs(by_title["Stretch"]["is_due_today"], True)
+        self.assertIs(by_title["Monday only"]["is_due_today"], False)
+        self.assertIs(task_detail.data["is_due_today"], True)
+
+        self.assertEqual(today.data["date"], "2026-06-16")
+        self.assertEqual([t["title"] for t in today.data["tasks"]], ["Stretch"])
+
+
+class DstSwitchTests(TaskStatusTestBase):
+    """Europe/Copenhagen switches to summer time at 2026-03-29 01:00 UTC."""
+
+    tz_name = "Europe/Copenhagen"
+    # 2026-03-29 22:30 UTC is 2026-03-30 00:30 CEST (UTC+2).
+    now = utc(2026, 3, 29, 22, 30)
+
+    def test_completion_after_local_midnight_counts(self):
+        self.complete(utc(2026, 3, 29, 22, 15))  # 00:15 local on the 30th
+        with frozen_now(self.now):
+            self.assert_all(True)
+
+    def test_completion_before_local_midnight_does_not_count(self):
+        self.complete(utc(2026, 3, 29, 21, 45))  # 23:45 local on the 29th
+        with frozen_now(self.now):
+            self.assert_all(False)
+
+
+class TodayEndpointTests(TaskStatusTestBase):
+    def test_explicit_date_output_is_unchanged(self):
+        """The Today endpoint's response for a fixed dataset, field by field."""
+        created = utc(2026, 5, 1, 7, 0)
+        with frozen_now(created):
+            weekly = Task.objects.create(
+                routine=self.routine,
+                title="Monday review",
+                description="Plan the week",
+                recurrence_type="weekly",
+                recurrence_metadata={"weekdays": [0]},
+                due_time="09:30",
+                alarm_enabled=True,
+                alarm_minutes_before=10,
+            )
+            Task.objects.create(
+                routine=self.routine,
+                title="Weekend only",
+                recurrence_type="weekly",
+                recurrence_metadata={"weekdays": [5, 6]},
+            )
+        earlier = utc(2026, 5, 1, 6, 0)
+        Task.objects.filter(id=self.task.id).update(
+            created_at=earlier, updated_at=earlier
+        )
+        self.complete(utc(2026, 6, 15, 8, 0))  # Monday 2026-06-15
+
+        response = self.client.get("/api/routines/today/?date=2026-06-15")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        def task_json(task, order, completed, **extra):
+            data = {
+                "id": task.id,
+                "routine": self.routine.id,
+                "routine_name": "Morning",
+                "title": task.title,
+                "description": "",
+                "order": order,
+                "recurrence_type": task.recurrence_type,
+                "recurrence_metadata": task.recurrence_metadata,
+                "due_time": None,
+                "alarm_enabled": False,
+                "alarm_minutes_before": 15,
+                "is_due_today": True,
+                "is_completed_today": completed,
+                "completions_count": 1 if completed else 0,
+                "created_at": "2026-05-01T07:00:00Z",
+                "updated_at": "2026-05-01T07:00:00Z",
+            }
+            data.update(extra)
+            return data
+
+        expected = {
+            "date": "2026-06-15",
+            "tasks": [
+                task_json(
+                    self.task,
+                    0,
+                    True,
+                    created_at="2026-05-01T06:00:00Z",
+                    updated_at="2026-05-01T06:00:00Z",
+                ),
+                task_json(
+                    weekly,
+                    0,
+                    False,
+                    description="Plan the week",
+                    due_time="09:30:00",
+                    alarm_enabled=True,
+                    alarm_minutes_before=10,
+                ),
+            ],
+        }
+        self.assertEqual(response.json(), expected)
+        self.assertEqual(
+            list(response.json()["tasks"][0].keys()),
+            list(expected["tasks"][0].keys()),
+        )
+
+    def test_without_date_uses_user_local_date(self):
+        self.user.profile.timezone = "Pacific/Kiritimati"
+        self.user.profile.save()
+        with frozen_now(utc(2026, 6, 15, 20, 0)):
+            response = self.client.get("/api/routines/today/")
+        self.assertEqual(response.data["date"], "2026-06-16")
+
+
+class SerializerWithoutRequestTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username="norequest", password="pw")
+        self.routine = Routine.objects.create(user=self.user, name="Evening")
+        self.task = Task.objects.create(
+            routine=self.routine, title="Read", recurrence_type="daily"
+        )
+        TaskCompletion.objects.create(user=self.user, task=self.task)
+
+    def test_task_serializer_without_context(self):
+        data = TaskSerializer(self.task).data
+        self.assertIs(data["is_completed_today"], False)
+        self.assertIs(data["is_due_today"], True)
+
+    def test_routine_serializer_without_context(self):
+        data = RoutineSerializer(self.routine).data
+        self.assertEqual(data["due_today_count"], 1)
+        self.assertIs(data["tasks"][0]["is_completed_today"], False)
+
+
+class UserLocalTodayTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username="localtoday", password="pw")
+
+    def test_uses_profile_timezone(self):
+        self.user.profile.timezone = "Pacific/Kiritimati"
+        self.user.profile.save()
+        with frozen_now(utc(2026, 6, 15, 20, 0)):
+            self.assertEqual(user_local_today(self.user), date(2026, 6, 16))
+
+    def test_unknown_timezone_falls_back_to_utc(self):
+        self.user.profile.timezone = "Not/AZone"
+        self.user.profile.save()
+        with frozen_now(utc(2026, 6, 15, 20, 0)):
+            self.assertEqual(user_local_today(self.user), date(2026, 6, 15))
+
+    def test_user_without_profile_falls_back_to_utc(self):
+        UserProfile.objects.filter(user=self.user).delete()
+        user = User.objects.get(pk=self.user.pk)
+        with frozen_now(utc(2026, 6, 15, 20, 0)):
+            self.assertEqual(user_local_today(user), date(2026, 6, 15))

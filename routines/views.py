@@ -1,9 +1,9 @@
-from datetime import date, datetime
+from datetime import datetime
 
 from django.db import transaction
 from django.utils import timezone
 from drf_spectacular.types import OpenApiTypes
-from drf_spectacular.utils import extend_schema, OpenApiParameter, OpenApiResponse
+from drf_spectacular.utils import OpenApiParameter, OpenApiResponse, extend_schema
 from rest_framework import permissions, status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.generics import (
@@ -13,15 +13,14 @@ from rest_framework.generics import (
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from .models import Routine, Task, TaskCompletion
+from .models import Routine, Task, TaskCompletion, user_local_today
 from .serializers import (
     RoutineSerializer,
-    TaskSerializer,
-    TaskCompletionSerializer,
-    TaskReorderSerializer,
     TaskCompleteSerializer,
-    TodayRoutineSerializer,
     TaskCompletionListSerializer,
+    TaskReorderSerializer,
+    TaskSerializer,
+    TodayRoutineSerializer,
 )
 
 
@@ -35,7 +34,9 @@ class RoutineListCreateView(APIView):
     )
     def get(self, request):
         routines = Routine.objects.filter(user=request.user).prefetch_related("tasks")
-        serializer = RoutineSerializer(routines, many=True)
+        serializer = RoutineSerializer(
+            routines, many=True, context={"request": request}
+        )
         return Response(serializer.data)
 
     @extend_schema(
@@ -45,7 +46,7 @@ class RoutineListCreateView(APIView):
         description="Create a new routine for the authenticated user",
     )
     def post(self, request):
-        serializer = RoutineSerializer(data=request.data)
+        serializer = RoutineSerializer(data=request.data, context={"request": request})
         if serializer.is_valid():
             serializer.save(user=request.user)
             return Response(serializer.data, status=status.HTTP_201_CREATED)
@@ -73,7 +74,7 @@ class TaskListCreateView(APIView):
     )
     def get(self, request, routine_id):
         tasks = Task.objects.filter(routine_id=routine_id, routine__user=request.user)
-        serializer = TaskSerializer(tasks, many=True)
+        serializer = TaskSerializer(tasks, many=True, context={"request": request})
         return Response(serializer.data)
 
     @extend_schema(
@@ -90,7 +91,7 @@ class TaskListCreateView(APIView):
                 {"error": "Routine not found"}, status=status.HTTP_404_NOT_FOUND
             )
 
-        serializer = TaskSerializer(data=request.data)
+        serializer = TaskSerializer(data=request.data, context={"request": request})
         if serializer.is_valid():
             serializer.save(routine=routine)
             return Response(serializer.data, status=status.HTTP_201_CREATED)
@@ -242,8 +243,6 @@ class TaskReorderView(APIView):
 @api_view(["GET"])
 @permission_classes([permissions.IsAuthenticated])
 def today_routine(request):
-    from datetime import date, datetime
-
     date_param = request.query_params.get("date")
     if date_param:
         try:
@@ -254,7 +253,7 @@ def today_routine(request):
                 status=status.HTTP_400_BAD_REQUEST,
             )
     else:
-        target_date = date.today()
+        target_date = user_local_today(request.user)
 
     all_tasks = (
         Task.objects.filter(routine__user=request.user)
