@@ -24,7 +24,9 @@ def canonicalize(apps, schema_editor):
         except (pytz.UnknownTimeZoneError, ZoneInfoNotFoundError, ValueError):
             continue
         if name != value:
-            UserProfile.objects.filter(pk=profile.pk).update(timezone=name)
+            UserProfile.objects.filter(pk=profile.pk, timezone=value).update(
+                timezone=name
+            )
 
 
 class Migration(migrations.Migration):
