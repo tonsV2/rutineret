@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 
 from django.db import transaction
 from django.db.models import Prefetch
@@ -25,6 +25,7 @@ from .models import (
     Task,
     TaskCompletion,
     annotate_task_status,
+    local_day_bounds,
     user_local_today,
 )
 from .serializers import (
@@ -43,20 +44,31 @@ class InvalidDateParameter(APIException):
     default_code = "invalid_date"
 
 
-def request_target_date(request):
+MIN_TARGET_DATE = date(1900, 1, 1)
+MAX_TARGET_DATE = date(9998, 12, 31)
+
+
+def request_target_date(request, honour_param=None):
     """The date "today" means for this request, computed once per request.
 
     ``?date=YYYY-MM-DD`` (the client's local date) wins; otherwise the date in
-    the user's profile timezone. A malformed date raises a 400.
+    the user's profile timezone. The parameter is read only on safe methods,
+    unless ``honour_param`` says otherwise, so it can never block a write. A
+    malformed or out-of-range date raises a 400.
     """
     cached = getattr(request, "_routines_target_date", None)
     if cached is not None:
         return cached
-    date_param = request.query_params.get("date")
+    if honour_param is None:
+        honour_param = request.method in permissions.SAFE_METHODS
+    date_param = request.query_params.get("date") if honour_param else None
     if date_param:
         try:
             target_date = datetime.strptime(date_param, "%Y-%m-%d").date()
-        except ValueError:
+            if not MIN_TARGET_DATE <= target_date <= MAX_TARGET_DATE:
+                raise ValueError(date_param)
+            local_day_bounds(request.user, target_date)
+        except (ValueError, OverflowError):
             raise InvalidDateParameter() from None
     else:
         target_date = user_local_today(request.user)
@@ -137,6 +149,18 @@ class RoutineDetailView(RetrieveUpdateDestroyAPIView):
 
     def perform_update(self, serializer):
         serializer.save(user=self.request.user)
+
+    def update(self, request, *args, **kwargs):
+        # Like UpdateModelMixin.update, but the response is serialized from a
+        # fresh fetch through the annotated queryset: saving drops the
+        # prefetched tasks, which would cost queries per task.
+        partial = kwargs.pop("partial", False)
+        instance = self.get_object()
+        serializer = self.get_serializer(instance, data=request.data, partial=partial)
+        serializer.is_valid(raise_exception=True)
+        self.perform_update(serializer)
+        instance = self.get_queryset().get(pk=instance.pk)
+        return Response(self.get_serializer(instance).data)
 
 
 class TaskListCreateView(APIView):
@@ -228,6 +252,17 @@ class TaskCompleteView(APIView):
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
     @extend_schema(
+        parameters=[
+            OpenApiParameter(
+                name="date",
+                type=OpenApiTypes.DATE,
+                location=OpenApiParameter.QUERY,
+                description=(
+                    "Day whose completion is removed (YYYY-MM-DD, the client's "
+                    "local date; defaults to today in the user's timezone)"
+                ),
+            )
+        ],
         responses={204: OpenApiResponse(description="Task marked as incomplete")},
         summary="Mark Task as Uncompleted",
         description="Remove a completion for this task from today only",
@@ -240,28 +275,15 @@ class TaskCompleteView(APIView):
                 {"error": "Task not found"}, status=status.HTTP_404_NOT_FOUND
             )
 
-        import pytz
-
-        try:
-            user_tz = pytz.timezone(request.user.profile.timezone)
-        except (AttributeError, pytz.UnknownTimeZoneError):
-            user_tz = pytz.UTC
-
-        now_utc = timezone.now()
-        now_user_tz = now_utc.astimezone(user_tz)
-        target_date = now_user_tz.date()
-
-        start_of_day_local = datetime.combine(target_date, datetime.min.time())
-        end_of_day_local = datetime.combine(target_date, datetime.max.time())
-
-        start_of_day_utc = user_tz.localize(start_of_day_local).astimezone(pytz.UTC)
-        end_of_day_utc = user_tz.localize(end_of_day_local).astimezone(pytz.UTC)
+        start, end = local_day_bounds(
+            request.user, request_target_date(request, honour_param=True)
+        )
 
         today_completion = TaskCompletion.objects.filter(
             user=request.user,
             task=task,
-            completed_at__gte=start_of_day_utc,
-            completed_at__lte=end_of_day_utc,
+            completed_at__gte=start,
+            completed_at__lt=end,
         ).first()
 
         if today_completion is None:

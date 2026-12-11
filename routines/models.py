@@ -1,7 +1,7 @@
 import calendar
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-import pytz
 from django.contrib.auth import get_user_model
 from django.db import models
 from django.db.models import Count, Exists, OuterRef, Subquery
@@ -11,16 +11,16 @@ from django.utils import timezone
 User = get_user_model()
 
 
-def user_timezone(user):
+def user_timezone(user) -> ZoneInfo:
     """Return the user's profile timezone, or UTC if it is missing or unknown.
 
     A user without a profile raises RelatedObjectDoesNotExist, which is an
     AttributeError, so it falls back to UTC as well.
     """
     try:
-        return pytz.timezone(user.profile.timezone)
-    except (AttributeError, pytz.UnknownTimeZoneError):
-        return pytz.UTC
+        return ZoneInfo(user.profile.timezone)
+    except (AttributeError, TypeError, ValueError, ZoneInfoNotFoundError):
+        return ZoneInfo("UTC")
 
 
 def user_local_today(user) -> date:
@@ -29,12 +29,18 @@ def user_local_today(user) -> date:
 
 
 def local_day_bounds(user, day: date) -> tuple[datetime, datetime]:
-    """Return the half-open UTC range [start, end) of ``day`` in the user's zone."""
+    """Return the half-open UTC range [start, end) of ``day`` in the user's zone.
+
+    Local midnight is taken with fold=0: where midnight occurs twice (a fall-back
+    at midnight) that is its first occurrence, and where midnight is skipped (a
+    spring-forward at midnight) it maps to the instant the day actually starts.
+    """
     tz = user_timezone(user)
-    start = tz.localize(datetime.combine(day, time.min)).astimezone(pytz.UTC)
-    next_day = day + timedelta(days=1)
-    end = tz.localize(datetime.combine(next_day, time.min)).astimezone(pytz.UTC)
-    return start, end
+
+    def midnight_utc(d):
+        return datetime.combine(d, time.min, tzinfo=tz).astimezone(UTC)
+
+    return midnight_utc(day), midnight_utc(day + timedelta(days=1))
 
 
 def annotate_task_status(queryset, user, day: date):

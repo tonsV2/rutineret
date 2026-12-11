@@ -445,3 +445,148 @@ class ProfileEdgeCaseTests(TaskStatusTestBase):
             "/api/routines/today/?date=bad",
         ]:
             self.assertEqual(self.client.get(url).status_code, 401, url)
+
+
+class UncompleteDateTests(TaskStatusTestBase):
+    def test_new_york_client_uncompletes_between_local_and_utc_midnight(self):
+        # Profile left at UTC; the client is in New York. Completed at 10:00 EST
+        # on 2026-12-10, uncompleted at 20:00 EST, already 2026-12-11 in UTC.
+        self.complete(utc(2026, 12, 10, 15, 0))
+        url = f"/api/routines/tasks/{self.task.id}/complete/"
+        with frozen_now(utc(2026, 12, 11, 1, 0)):
+            without_date = self.client.delete(url)
+            with_date = self.client.delete(f"{url}?date=2026-12-10")
+        self.assertEqual(without_date.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(with_date.status_code, status.HTTP_204_NO_CONTENT)
+        self.assertFalse(TaskCompletion.objects.exists())
+
+    def test_completion_at_next_local_midnight_is_not_removed(self):
+        self.complete(utc(2026, 12, 11, 0, 0))  # first instant of 2026-12-11 UTC
+        url = f"/api/routines/tasks/{self.task.id}/complete/?date=2026-12-10"
+        with frozen_now(utc(2026, 12, 11, 1, 0)):
+            response = self.client.delete(url)
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertTrue(TaskCompletion.objects.exists())
+
+    def test_malformed_date_is_rejected(self):
+        self.complete(utc(2026, 12, 10, 15, 0))
+        response = self.client.delete(
+            f"/api/routines/tasks/{self.task.id}/complete/?date=bad"
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertTrue(TaskCompletion.objects.exists())
+
+
+class ExtremeDateTests(TaskStatusTestBase):
+    def test_out_of_range_dates_are_rejected(self):
+        for tz in ["UTC", "Pacific/Kiritimati", "Etc/GMT+12"]:
+            UserProfile.objects.filter(user=self.user).update(timezone=tz)
+            self.client.force_authenticate(user=User.objects.get(pk=self.user.pk))
+            for value in ["0001-01-01", "1899-12-31", "9999-12-31"]:
+                response = self.client.get(f"/api/routines/routines/?date={value}")
+                self.assertEqual(response.status_code, 400, (tz, value))
+                self.assertEqual(
+                    response.json(), {"error": "Invalid date format. Use YYYY-MM-DD"}
+                )
+            for value in ["1900-01-01", "9998-12-31"]:
+                response = self.client.get(f"/api/routines/routines/?date={value}")
+                self.assertEqual(response.status_code, 200, (tz, value))
+
+
+class WritesIgnoreDateParameterTests(TaskStatusTestBase):
+    def test_bad_date_does_not_block_writes(self):
+        routine_url = f"/api/routines/routines/{self.routine.id}/?date=bad"
+        task_url = f"/api/routines/tasks/{self.task.id}/?date=bad"
+        responses = [
+            self.client.patch(task_url, {"title": "Renamed"}, format="json"),
+            self.client.put(
+                task_url,
+                {"title": "Put", "recurrence_type": "daily"},
+                format="json",
+            ),
+            self.client.patch(routine_url, {"name": "Renamed"}, format="json"),
+            self.client.post(
+                "/api/routines/routines/?date=bad", {"name": "New"}, format="json"
+            ),
+            self.client.post(
+                f"/api/routines/routines/{self.routine.id}/tasks/?date=bad",
+                {"title": "New", "recurrence_type": "daily"},
+                format="json",
+            ),
+        ]
+        self.assertEqual([r.status_code for r in responses], [200, 200, 200, 201, 201])
+        self.assertEqual(Task.objects.get(pk=self.task.pk).title, "Put")
+        self.assertEqual(Routine.objects.get(pk=self.routine.pk).name, "Renamed")
+
+        self.assertEqual(self.client.delete(task_url).status_code, 204)
+        self.assertEqual(self.client.delete(routine_url).status_code, 204)
+
+    def test_writes_report_status_for_the_profile_date(self):
+        self.user.profile.timezone = "Pacific/Kiritimati"
+        self.user.profile.save()
+        self.complete(utc(2026, 6, 15, 18, 0))  # local 2026-06-16 08:00
+        with frozen_now(utc(2026, 6, 15, 20, 0)):
+            response = self.client.patch(
+                f"/api/routines/tasks/{self.task.id}/?date=2026-06-15",
+                {"title": "Renamed"},
+                format="json",
+            )
+        self.assertIs(response.data["is_completed_today"], True)
+
+
+class RoutineUpdateQueryCountTests(TaskStatusTestBase):
+    def test_patch_response_is_annotated(self):
+        def patch_queries(extra_tasks):
+            for i in range(extra_tasks):
+                task = Task.objects.create(
+                    routine=self.routine, title=f"Extra {i}", recurrence_type="daily"
+                )
+                TaskCompletion.objects.create(user=self.user, task=task)
+            with CaptureQueriesContext(connection) as queries:
+                response = self.client.patch(
+                    f"/api/routines/routines/{self.routine.id}/",
+                    {"name": "Renamed"},
+                    format="json",
+                )
+            self.assertEqual(response.status_code, 200)
+            return len(queries.captured_queries), response
+
+        small, _ = patch_queries(1)
+        large, response = patch_queries(5)
+        self.assertEqual(small, large)
+        self.assertEqual(response.data["name"], "Renamed")
+        self.assertEqual(response.data["tasks_count"], 7)
+        extra = [t for t in response.data["tasks"] if t["title"].startswith("Extra")]
+        self.assertTrue(all(t["is_completed_today"] for t in extra))
+        self.assertTrue(all(t["completions_count"] == 1 for t in extra))
+
+
+class MidnightTransitionTests(TaskStatusTestBase):
+    """America/Havana changes clocks at midnight."""
+
+    tz_name = "America/Havana"
+
+    def test_fall_back_at_midnight(self):
+        # 2026-11-01 01:00 CDT falls back to 00:00 CST, so 00:00-01:00 occurs
+        # twice. 04:30 UTC is 00:30 CDT, the first occurrence, on 2026-11-01.
+        self.complete(utc(2026, 11, 1, 4, 30))
+        url = f"/api/routines/tasks/{self.task.id}/"
+        self.assertIs(
+            self.client.get(f"{url}?date=2026-10-31").data["is_completed_today"], False
+        )
+        self.assertIs(
+            self.client.get(f"{url}?date=2026-11-01").data["is_completed_today"], True
+        )
+
+    def test_spring_forward_at_midnight(self):
+        # 2026-03-08 00:00 CST jumps to 01:00 CDT (05:00 UTC); 04:59 UTC is
+        # still 2026-03-07 locally and 05:00 UTC is the start of 2026-03-08.
+        url = f"/api/routines/tasks/{self.task.id}/"
+        self.complete(utc(2026, 3, 8, 4, 59))
+        self.assertIs(
+            self.client.get(f"{url}?date=2026-03-08").data["is_completed_today"], False
+        )
+        self.complete(utc(2026, 3, 8, 5, 0))
+        self.assertIs(
+            self.client.get(f"{url}?date=2026-03-08").data["is_completed_today"], True
+        )
