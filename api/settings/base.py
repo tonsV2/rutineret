@@ -55,6 +55,7 @@ INSTALLED_APPS = [
     "django_celery_results",
     "users",
     "routines",
+    "app_releases",
 ]
 
 MIDDLEWARE = [
@@ -282,3 +283,9 @@ DEFAULT_FROM_EMAIL = os.environ.get("DEFAULT_FROM_EMAIL", "noreply@rutineret.com
 # "console" prints payloads (no Firebase project needed); "fcm" sends via
 # firebase-admin using GOOGLE_APPLICATION_CREDENTIALS.
 PUSH_BACKEND = os.environ.get("PUSH_BACKEND", "console")
+
+# Android app releases (app_releases): APKs are stored in Postgres in chunks.
+APP_RELEASE_MAX_APK_BYTES = 200 * 1024 * 1024
+APP_RELEASE_CHUNK_BYTES = 1024 * 1024
+# Releases whose APK bytes are kept; older ones keep only their row.
+APP_RELEASE_KEEP_APKS = 2
