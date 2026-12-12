@@ -6,14 +6,25 @@ from django.contrib.auth import get_user_model
 from django.conf import settings
 from django.shortcuts import redirect
 from django.urls import reverse
+from drf_spectacular.contrib.rest_framework_simplejwt import SimpleJWTScheme
 from drf_spectacular.utils import extend_schema
 from rest_framework import permissions, status
 from rest_framework.decorators import api_view, permission_classes
+from rest_framework.exceptions import AuthenticationFailed
 from rest_framework.generics import ListAPIView, RetrieveUpdateAPIView
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from rest_framework_simplejwt.authentication import JWTAuthentication
+from rest_framework_simplejwt.exceptions import (
+    InvalidToken,
+    TokenBackendError,
+    TokenError,
+)
+from rest_framework_simplejwt.settings import api_settings as jwt_settings
+from rest_framework_simplejwt.state import token_backend
+from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken
 from rest_framework_simplejwt.tokens import RefreshToken
-from rest_framework_simplejwt.views import TokenObtainPairView
+from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
 from .models import DeviceToken, Role, UserProfile
 from .serializers import (
@@ -83,21 +94,88 @@ class CustomLoginView(TokenObtainPairView):
         )
 
 
+class OptionalJWTAuthentication(JWTAuthentication):
+    """JWT authentication that treats an invalid or expired access token as none.
+
+    Used by logout, where a posted refresh token is the credential, so an
+    expired access token must not turn the request into a 401.
+    """
+
+    def authenticate(self, request):
+        try:
+            return super().authenticate(request)
+        except (AuthenticationFailed, InvalidToken):
+            return None
+
+
+class OptionalJWTScheme(SimpleJWTScheme):
+    """Document OptionalJWTAuthentication like simplejwt's own scheme."""
+
+    target_class = OptionalJWTAuthentication
+
+
+class RefreshTokenOrAuthenticated(permissions.BasePermission):
+    """Allow a request that posts a refresh token, else require a login."""
+
+    def has_permission(self, request, view):
+        if _posted_refresh_token(request):
+            return True
+        return bool(request.user and request.user.is_authenticated)
+
+
+# A posted refresh token is its own credential: its signature is checked before
+# it is blacklisted, so logout works after the access token has expired.
+# Without one, logout needs a valid access token and revokes nothing.
 class LogoutView(APIView):
-    permission_classes = [permissions.IsAuthenticated]
+    authentication_classes = [OptionalJWTAuthentication]
+    permission_classes = [RefreshTokenOrAuthenticated]
 
     def post(self, request):
-        try:
-            refresh_token = request.data.get("refresh")
-            if refresh_token:
-                token = RefreshToken(refresh_token)
-                token.blacklist()
+        refresh_token = _posted_refresh_token(request)
+        if refresh_token:
+            try:
+                RefreshToken(refresh_token).blacklist()
+            except TokenError:
+                # Logout is idempotent: a validly signed token that is already
+                # blacklisted (a repeated logout) counts as logged out.
+                if not _is_blacklisted(refresh_token):
+                    return Response(
+                        {"error": "Invalid token"},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
 
-            return Response({"message": "Logout successful"}, status=status.HTTP_200_OK)
-        except Exception:
-            return Response(
-                {"error": "Invalid token"}, status=status.HTTP_400_BAD_REQUEST
-            )
+        return Response({"message": "Logout successful"}, status=status.HTTP_200_OK)
+
+
+# Refresh that answers 401, not 500, when the token's user was deleted:
+# simplejwt's serializer looks the user up with objects.get() and lets
+# DoesNotExist escape; inactive users are already rejected with 401. The
+# serializer stays simplejwt's own and the view keeps its docstring (no
+# docstring here), so the OpenAPI schema does not change.
+class ActiveUserTokenRefreshView(TokenRefreshView):
+    def post(self, request, *args, **kwargs):
+        try:
+            return super().post(request, *args, **kwargs)
+        except User.DoesNotExist:
+            raise AuthenticationFailed(
+                "No active account found for the given token.",
+                "no_active_account",
+            ) from None
+
+
+def _posted_refresh_token(request):
+    data = request.data
+    token = data.get("refresh") if hasattr(data, "get") else None
+    return token if isinstance(token, str) else None
+
+
+def _is_blacklisted(raw_token):
+    try:
+        payload = token_backend.decode(raw_token, verify=True)
+    except TokenBackendError:
+        return False
+    jti = payload.get(jwt_settings.JTI_CLAIM)
+    return BlacklistedToken.objects.filter(token__jti=jti).exists()
 
 
 @extend_schema(
