@@ -9,11 +9,16 @@ from django.urls import reverse
 from drf_spectacular.utils import extend_schema
 from rest_framework import permissions, status
 from rest_framework.decorators import api_view, permission_classes
+from rest_framework.exceptions import AuthenticationFailed
 from rest_framework.generics import ListAPIView, RetrieveUpdateAPIView
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from rest_framework_simplejwt.exceptions import TokenBackendError, TokenError
+from rest_framework_simplejwt.settings import api_settings as jwt_settings
+from rest_framework_simplejwt.state import token_backend
+from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken
 from rest_framework_simplejwt.tokens import RefreshToken
-from rest_framework_simplejwt.views import TokenObtainPairView
+from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
 from .models import DeviceToken, Role, UserProfile
 from .serializers import (
@@ -87,17 +92,45 @@ class LogoutView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
-        try:
-            refresh_token = request.data.get("refresh")
-            if refresh_token:
-                token = RefreshToken(refresh_token)
-                token.blacklist()
+        refresh_token = request.data.get("refresh")
+        if refresh_token:
+            try:
+                RefreshToken(refresh_token).blacklist()
+            except TokenError:
+                # Logout is idempotent: a validly signed token that is already
+                # blacklisted (a repeated logout) counts as logged out.
+                if not _is_blacklisted(refresh_token):
+                    return Response(
+                        {"error": "Invalid token"},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
 
-            return Response({"message": "Logout successful"}, status=status.HTTP_200_OK)
-        except Exception:
-            return Response(
-                {"error": "Invalid token"}, status=status.HTTP_400_BAD_REQUEST
-            )
+        return Response({"message": "Logout successful"}, status=status.HTTP_200_OK)
+
+
+# Refresh that answers 401, not 500, when the token's user was deleted:
+# simplejwt's serializer looks the user up with objects.get() and lets
+# DoesNotExist escape; inactive users are already rejected with 401. The
+# serializer stays simplejwt's own and the view keeps its docstring (no
+# docstring here), so the OpenAPI schema does not change.
+class ActiveUserTokenRefreshView(TokenRefreshView):
+    def post(self, request, *args, **kwargs):
+        try:
+            return super().post(request, *args, **kwargs)
+        except User.DoesNotExist:
+            raise AuthenticationFailed(
+                "No active account found for the given token.",
+                "no_active_account",
+            ) from None
+
+
+def _is_blacklisted(raw_token):
+    try:
+        payload = token_backend.decode(raw_token, verify=True)
+    except TokenBackendError:
+        return False
+    jti = payload.get(jwt_settings.JTI_CLAIM)
+    return BlacklistedToken.objects.filter(token__jti=jti).exists()
 
 
 @extend_schema(
