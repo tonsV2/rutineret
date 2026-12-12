@@ -67,6 +67,19 @@ uv run poe dev  # Start development server
 - CORS support for frontend integration
 - Comprehensive testing suite
 
+## Android releases
+
+The API serves the Android app's APK, stored in Postgres (app `app_releases`):
+
+- `GET /api/app/android/latest/?version_code=<installed>` - the newest release and whether the caller should update; public
+- `GET /api/app/android/releases/<version_code>/apk/` - the APK of one release, cacheable forever (ETag is the sha256; `If-None-Match` answers 304); public
+- `GET /api/app/android/latest/apk/` - redirects to the newest APK, for sharing a download link; public
+- `POST /api/app/android/releases/` - publish a release (multipart: `apk`, `version_code`, `version_name`, `notes`)
+
+Publishing needs the Django permission `app_releases.add_apprelease`; superusers have it implicitly. To use a dedicated release account, create a user and grant it that permission (Django admin: Users, then User permissions, "app_releases | app release | Can add app release"). A version code can be published once, and only above the newest release; a bad build is replaced by publishing a higher one. Publishing a version code that already exists answers 409 with `code` `version_taken` and the stored release's `version_name` and `sha256`, so a publisher retrying after a lost reply can tell from that one call whether its first attempt went through.
+
+Only the APKs of the newest `APP_RELEASE_KEEP_APKS` (2) releases are kept; older releases keep their row, shown read-only in Django admin, and their download answers 410. Uploads are limited to `APP_RELEASE_MAX_APK_BYTES` (200 MiB).
+
 ## API Documentation
 
 Once running, visit:

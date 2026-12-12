@@ -53,7 +53,7 @@ packages = ["api", "users"]
 [tool.pytest.ini_options]
 DJANGO_SETTINGS_MODULE = "api.settings.development"
 python_files = ["test_*.py", "*_test.py", "tests.py"]
-addopts = "--cov=users --cov-report=term-missing --cov-report=html"
+addopts = "--cov=users --cov=app_releases --cov-report=term-missing --cov-report=html"
 
 [tool.ruff]
 line-length = 88
@@ -68,8 +68,8 @@ lint.exclude = [
 
 [tool.poe.tasks]
 dev = "manage.py runserver --settings=api.settings.development"
-test = "pytest --cov=users --cov-report=term-missing"
-test-verbose = "pytest -v --cov=users --cov-report=term-missing --cov-report=html"
+test = "pytest --cov=users --cov=app_releases --cov-report=term-missing"
+test-verbose = "pytest -v --cov=users --cov=app_releases --cov-report=term-missing --cov-report=html"
 migrate = "manage.py migrate"
 setup = "manage.py setup_initial_data"
 shell = "manage.py shell"
