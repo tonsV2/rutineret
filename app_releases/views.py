@@ -1,9 +1,15 @@
 import re
 
 from django.conf import settings
-from django.http import HttpResponseRedirect, StreamingHttpResponse
+from django.http import (
+    HttpResponse,
+    HttpResponseNotModified,
+    HttpResponseRedirect,
+    StreamingHttpResponse,
+)
 from django.shortcuts import get_object_or_404
 from django.urls import reverse
+from django.utils.http import parse_etags
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, OpenApiResponse, extend_schema
 from rest_framework import permissions, status
@@ -101,6 +107,7 @@ class AndroidApkDownloadView(PublicAppReleaseView):
     @extend_schema(
         responses={
             (200, APK_CONTENT_TYPE): OpenApiTypes.BINARY,
+            304: OpenApiResponse(description="If-None-Match matched the ETag"),
             404: OpenApiResponse(description="No release with this version code"),
             410: OpenApiResponse(
                 description="The release's APK was removed by retention"
@@ -115,17 +122,35 @@ class AndroidApkDownloadView(PublicAppReleaseView):
         if release.pruned_at is not None:
             raise Gone()
 
-        response = StreamingHttpResponse(
-            services.iter_apk_chunks(release.id, release.chunk_count),
-            content_type=APK_CONTENT_TYPE,
-        )
-        response["Content-Length"] = str(release.size)
-        response["Content-Disposition"] = (
-            f'attachment; filename="rutineret-{release.version_name}.apk"'
-        )
-        response["ETag"] = f'"{release.sha256}"'
+        etag = f'"{release.sha256}"'
+        if _etag_matches(request, etag):
+            response = HttpResponseNotModified()
+        elif request.method == "HEAD":
+            response = HttpResponse(content_type=APK_CONTENT_TYPE)
+        else:
+            response = StreamingHttpResponse(
+                services.iter_apk_chunks(release.id, release.chunk_count),
+                content_type=APK_CONTENT_TYPE,
+            )
+        if response.status_code == status.HTTP_200_OK:
+            response["Content-Length"] = str(release.size)
+            response["Content-Disposition"] = (
+                f'attachment; filename="rutineret-{release.version_name}.apk"'
+            )
+        response["ETag"] = etag
         response["Cache-Control"] = "public, max-age=31536000, immutable"
         return response
+
+
+def _etag_matches(request, etag):
+    header = request.headers.get("If-None-Match")
+    if not header:
+        return False
+    candidates = parse_etags(header)
+    # Weak comparison, as RFC 9110 prescribes for If-None-Match.
+    return "*" in candidates or any(
+        candidate.removeprefix("W/") == etag for candidate in candidates
+    )
 
 
 class LatestAndroidApkView(PublicAppReleaseView):
@@ -174,7 +199,8 @@ class PublishAndroidReleaseView(APIView):
                 description="Missing permission app_releases.add_apprelease"
             ),
             409: OpenApiResponse(
-                description="code version_taken (already published) or "
+                description="code version_taken (already published; the body "
+                "also carries the stored release's version_name and sha256) or "
                 "version_not_newer (below the latest release)"
             ),
             413: OpenApiResponse(description="The APK is too large"),
@@ -186,8 +212,10 @@ class PublishAndroidReleaseView(APIView):
     def post(self, request):
         max_bytes = settings.APP_RELEASE_MAX_APK_BYTES
 
-        # Checked before request.data is touched: DRF parses lazily, so an
-        # oversized body is refused without spooling it to disk.
+        # Checked before request.data is touched. The server has already
+        # received the body by now (under ASGI Django spools it to a temp file
+        # before the view runs), so this does not save that upload; it saves
+        # the multipart parser writing a second copy of the APK to disk.
         try:
             content_length = int(request.META.get("CONTENT_LENGTH") or 0)
         except ValueError:
@@ -212,10 +240,11 @@ class PublishAndroidReleaseView(APIView):
                 user=request.user,
             )
         except services.ReleaseConflictError as conflict:
-            return Response(
-                {"code": conflict.code, "detail": conflict.detail},
-                status=status.HTTP_409_CONFLICT,
-            )
+            body = {"code": conflict.code, "detail": conflict.detail}
+            if conflict.release is not None:
+                body["version_name"] = conflict.release.version_name
+                body["sha256"] = conflict.release.sha256
+            return Response(body, status=status.HTTP_409_CONFLICT)
 
         return Response(
             AppReleaseSerializer(release).data, status=status.HTTP_201_CREATED

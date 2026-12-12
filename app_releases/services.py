@@ -25,10 +25,13 @@ PUBLISH_ADVISORY_LOCK_KEY = 0x61707072656C73
 class ReleaseConflictError(Exception):
     """The version code cannot be published; code is the API error code."""
 
-    def __init__(self, code, detail):
+    def __init__(self, code, detail, release=None):
         super().__init__(detail)
         self.code = code
         self.detail = detail
+        # The already published release, for version_taken: a publisher whose
+        # earlier attempt committed but lost its reply can compare sha256.
+        self.release = release
 
 
 def latest_release():
@@ -62,7 +65,7 @@ def publish_release(file, version_code, version_name, notes, user):
             latest = latest_release()
             if latest is not None:
                 if latest.version_code == version_code:
-                    raise _version_taken(version_code)
+                    raise _version_taken(latest)
                 if latest.version_code > version_code:
                     raise ReleaseConflictError(
                         "version_not_newer",
@@ -91,8 +94,9 @@ def publish_release(file, version_code, version_name, notes, user):
     except IntegrityError as exc:
         # Backstop for the unique version code if the advisory lock is ever
         # bypassed (or on SQLite, where it is not taken).
-        if AppRelease.objects.filter(version_code=version_code).exists():
-            raise _version_taken(version_code) from exc
+        existing = AppRelease.objects.filter(version_code=version_code).first()
+        if existing is not None:
+            raise _version_taken(existing) from exc
         raise
 
     logger.info(
@@ -104,9 +108,11 @@ def publish_release(file, version_code, version_name, notes, user):
     return release
 
 
-def _version_taken(version_code):
+def _version_taken(release):
     return ReleaseConflictError(
-        "version_taken", f"version code {version_code} is already published"
+        "version_taken",
+        f"version code {release.version_code} is already published",
+        release=release,
     )
 
 

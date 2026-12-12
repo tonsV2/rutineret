@@ -1,4 +1,5 @@
 from django.contrib import admin
+from django.template.defaultfilters import filesizeformat
 
 from .models import AppRelease
 
@@ -15,11 +16,12 @@ class AppReleaseAdmin(admin.ModelAdmin):
     list_display = (
         "version_code",
         "version_name",
-        "size",
+        "size_display",
         "created_at",
         "published_by",
         "pruned_at",
     )
+    list_select_related = ("published_by",)
     readonly_fields = (
         "version_code",
         "version_name",
@@ -31,6 +33,10 @@ class AppReleaseAdmin(admin.ModelAdmin):
         "created_at",
         "pruned_at",
     )
+
+    @admin.display(description="size", ordering="size")
+    def size_display(self, obj):
+        return filesizeformat(obj.size)
 
     def has_add_permission(self, request):
         return False

@@ -180,6 +180,52 @@ class AppReleaseAPITests(APITestCase):
         )
         self.assertNotIn("Accept-Ranges", response)
 
+    def test_download_answers_304_for_matching_etag(self):
+        apk = fake_apk(b"cached bytes")
+        self.publish(7, apk=apk)
+        etag = f'"{hashlib.sha256(apk).hexdigest()}"'
+
+        for header in (etag, f"W/{etag}", f'"other", {etag}', "*"):
+            for method in (self.client.get, self.client.head):
+                response = method(apk_url(7), HTTP_IF_NONE_MATCH=header)
+                self.assertEqual(
+                    response.status_code, status.HTTP_304_NOT_MODIFIED, header
+                )
+                self.assertFalse(response.streaming)
+                self.assertEqual(response.content, b"")
+                self.assertEqual(response["ETag"], etag)
+                self.assertEqual(
+                    response["Cache-Control"], "public, max-age=31536000, immutable"
+                )
+
+        response = self.client.get(apk_url(7), HTTP_IF_NONE_MATCH='"other"')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(read_body(response), apk)
+
+    def test_head_sends_headers_without_reading_chunks(self):
+        apk = fake_apk(b"head bytes")
+        self.publish(7, apk=apk)
+        with mock.patch(
+            "app_releases.services.iter_apk_chunks",
+            side_effect=AssertionError("chunks read"),
+        ):
+            response = self.client.head(apk_url(7))
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.content, b"")
+        self.assertEqual(response["Content-Length"], str(len(apk)))
+        self.assertEqual(
+            response["Content-Type"], "application/vnd.android.package-archive"
+        )
+        self.assertEqual(response["ETag"], f'"{hashlib.sha256(apk).hexdigest()}"')
+
+    def test_admin_list_shows_releases(self):
+        self.publish(7)
+        self.client.force_login(self.admin)
+        response = self.client.get("/admin/app_releases/apprelease/")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertContains(response, "1.0.7")
+        self.assertContains(response, "bytes")
+
     # 5
     def test_latest_apk_redirects_to_versioned_url(self):
         self.publish(7)
@@ -232,12 +278,20 @@ class AppReleaseAPITests(APITestCase):
 
         response = self.publish(7, apk=fake_apk(b"other bytes"))
         self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
-        self.assertEqual(response.json()["code"], "version_taken")
-        self.assertIn("7", response.json()["detail"])
+        body = response.json()
+        self.assertEqual(body["code"], "version_taken")
+        self.assertIn("7", body["detail"])
+        # The stored release, so a retry after a lost reply can tell whether
+        # its first attempt committed.
+        stored = AppRelease.objects.get(version_code=7)
+        self.assertEqual(body["sha256"], stored.sha256)
+        self.assertEqual(body["sha256"], hashlib.sha256(fake_apk()).hexdigest())
+        self.assertEqual(body["version_name"], "1.0.7")
 
         response = self.publish(6)
         self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
         self.assertEqual(response.json()["code"], "version_not_newer")
+        self.assertNotIn("sha256", response.json())
         self.assertEqual(
             response.json()["detail"], "version code 6 is below the latest, 7"
         )
@@ -276,7 +330,9 @@ class AppReleaseAPITests(APITestCase):
         response = self.publish(5, apk=fake_apk(b"x" * (MAX_APK - 4)))
         self.assertEqual(response.status_code, status.HTTP_201_CREATED)
 
-    def test_too_large_content_length_is_refused_before_parsing(self):
+    def test_too_large_content_length_is_refused_before_multipart_parsing(self):
+        # The server has the body already; this only avoids the parser writing
+        # a second copy of the upload.
         self.client.force_authenticate(self.publisher)
         with mock.patch(
             "rest_framework.parsers.MultiPartParser.parse",
@@ -434,3 +490,64 @@ class ConcurrentPublishTests(TransactionTestCase):
         self.assertEqual(AppRelease.objects.filter(version_code=5).count(), 1)
         release = AppRelease.objects.get(version_code=5)
         self.assertEqual(release.chunks.count(), release.chunk_count)
+
+    def test_lower_and_higher_code_at_once_never_store_lower_after_higher(self):
+        publisher = User.objects.create_user(
+            username="publisher", email="publisher@example.com", password="pw123456!"
+        )
+        grant_publish(publisher)
+
+        for round_ in range(6):
+            low, high = 10 * round_ + 1, 10 * round_ + 2
+            barrier = threading.Barrier(2)
+            statuses = {}
+
+            def publish(version_code, barrier=barrier, statuses=statuses):
+                try:
+                    client = APIClient()
+                    client.force_authenticate(publisher)
+                    barrier.wait()
+                    response = client.post(
+                        PUBLISH_URL,
+                        {
+                            "version_code": version_code,
+                            "version_name": f"1.0.{version_code}",
+                            "apk": SimpleUploadedFile(
+                                "a.apk", fake_apk(b"%d" % version_code * 20)
+                            ),
+                        },
+                        format="multipart",
+                    )
+                    statuses[version_code] = (
+                        response.status_code,
+                        response.json().get("code"),
+                    )
+                finally:
+                    connections.close_all()
+
+            threads = [
+                threading.Thread(target=publish, args=(code,)) for code in (low, high)
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+
+            # The higher code always wins.
+            self.assertEqual(statuses[high], (status.HTTP_201_CREATED, None))
+            stored_high = AppRelease.objects.get(version_code=high)
+            if statuses[low][0] == status.HTTP_201_CREATED:
+                # Allowed only if the lower one committed first.
+                stored_low = AppRelease.objects.get(version_code=low)
+                self.assertLess(stored_low.id, stored_high.id)
+            else:
+                self.assertEqual(
+                    statuses[low], (status.HTTP_409_CONFLICT, "version_not_newer")
+                )
+                self.assertFalse(AppRelease.objects.filter(version_code=low).exists())
+
+        # No release was ever stored after a higher one.
+        codes_in_insert_order = list(
+            AppRelease.objects.order_by("id").values_list("version_code", flat=True)
+        )
+        self.assertEqual(codes_in_insert_order, sorted(codes_in_insert_order))
