@@ -193,6 +193,7 @@ class AppReleaseAPITests(APITestCase):
                 )
                 self.assertFalse(response.streaming)
                 self.assertEqual(response.content, b"")
+                self.assertNotIn("Content-Length", response)
                 self.assertEqual(response["ETag"], etag)
                 self.assertEqual(
                     response["Cache-Control"], "public, max-age=31536000, immutable"
@@ -298,6 +299,20 @@ class AppReleaseAPITests(APITestCase):
 
         self.assert_no_release_written(count=1)
         self.assertEqual(AppReleaseChunk.objects.count(), chunks_before)
+
+    def test_taken_code_that_is_no_longer_latest_reports_version_taken(self):
+        apk = fake_apk(b"seven")
+        self.publish(7, apk=apk)
+        self.publish(8)
+
+        response = self.publish(7, apk=apk)
+
+        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
+        body = response.json()
+        self.assertEqual(body["code"], "version_taken")
+        self.assertEqual(body["sha256"], hashlib.sha256(apk).hexdigest())
+        self.assertEqual(body["version_name"], "1.0.7")
+        self.assert_no_release_written(count=2)
 
     # 8
     def test_validation_errors(self):

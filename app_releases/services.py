@@ -62,10 +62,14 @@ def publish_release(file, version_code, version_name, notes, user):
                         "SELECT pg_advisory_xact_lock(%s)", [PUBLISH_ADVISORY_LOCK_KEY]
                     )
 
+            # A taken code wins over "not newer", even when it is no longer
+            # the latest: a retry after a lost reply must get the stored sha256.
+            existing = AppRelease.objects.filter(version_code=version_code).first()
+            if existing is not None:
+                raise _version_taken(existing)
+
             latest = latest_release()
             if latest is not None:
-                if latest.version_code == version_code:
-                    raise _version_taken(latest)
                 if latest.version_code > version_code:
                     raise ReleaseConflictError(
                         "version_not_newer",
