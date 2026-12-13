@@ -35,6 +35,7 @@ urlpatterns = [
     path("admin/", admin.site.urls),
     path("api/auth/", include("users.urls")),
     path("api/routines/", include("routines.urls")),
+    path("api/app/", include("app_releases.urls")),
     path("api/health/", health_check, name="health_check"),
     # Django Allauth URLs
     path("accounts/", include("allauth.urls")),
