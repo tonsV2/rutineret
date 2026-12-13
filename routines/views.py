@@ -1,11 +1,18 @@
 from datetime import date, datetime
 
 from django.db import transaction
+from django.db.models import Prefetch
 from django.utils import timezone
 from drf_spectacular.types import OpenApiTypes
-from drf_spectacular.utils import extend_schema, OpenApiParameter, OpenApiResponse
+from drf_spectacular.utils import (
+    OpenApiParameter,
+    OpenApiResponse,
+    extend_schema,
+    extend_schema_view,
+)
 from rest_framework import permissions, status
 from rest_framework.decorators import api_view, permission_classes
+from rest_framework.exceptions import APIException
 from rest_framework.generics import (
     ListAPIView,
     RetrieveUpdateDestroyAPIView,
@@ -13,15 +20,88 @@ from rest_framework.generics import (
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from .models import Routine, Task, TaskCompletion
+from .models import (
+    Routine,
+    Task,
+    TaskCompletion,
+    annotate_task_status,
+    local_day_bounds,
+    user_local_today,
+)
 from .serializers import (
     RoutineSerializer,
-    TaskSerializer,
-    TaskCompletionSerializer,
-    TaskReorderSerializer,
     TaskCompleteSerializer,
-    TodayRoutineSerializer,
     TaskCompletionListSerializer,
+    TaskReorderSerializer,
+    TaskSerializer,
+    TodayRoutineSerializer,
+)
+
+
+class InvalidDateParameter(APIException):
+    status_code = status.HTTP_400_BAD_REQUEST
+    default_detail = {"error": "Invalid date format. Use YYYY-MM-DD"}
+    default_code = "invalid_date"
+
+
+MIN_TARGET_DATE = date(1900, 1, 1)
+MAX_TARGET_DATE = date(9998, 12, 31)
+
+
+def request_target_date(request, honour_param=None):
+    """The date "today" means for this request, computed once per request.
+
+    ``?date=YYYY-MM-DD`` (the client's local date) wins; otherwise the date in
+    the user's profile timezone. The parameter is read only on safe methods,
+    unless ``honour_param`` says otherwise, so it can never block a write. A
+    malformed or out-of-range date raises a 400.
+    """
+    cached = getattr(request, "_routines_target_date", None)
+    if cached is not None:
+        return cached
+    if honour_param is None:
+        honour_param = request.method in permissions.SAFE_METHODS
+    date_param = request.query_params.get("date") if honour_param else None
+    if date_param:
+        try:
+            target_date = datetime.strptime(date_param, "%Y-%m-%d").date()
+            if not MIN_TARGET_DATE <= target_date <= MAX_TARGET_DATE:
+                raise ValueError(date_param)
+            local_day_bounds(request.user, target_date)
+        except (ValueError, OverflowError):
+            raise InvalidDateParameter() from None
+    else:
+        target_date = user_local_today(request.user)
+    request._routines_target_date = target_date
+    return target_date
+
+
+def status_context(request):
+    return {"request": request, "target_date": request_target_date(request)}
+
+
+def annotated_tasks(request, queryset=None):
+    if queryset is None:
+        queryset = Task.objects.all()
+    return annotate_task_status(queryset, request.user, request_target_date(request))
+
+
+def routines_with_tasks(request):
+    return (
+        Routine.objects.filter(user=request.user)
+        .select_related("user")
+        .prefetch_related(Prefetch("tasks", queryset=annotated_tasks(request)))
+    )
+
+
+DATE_PARAMETER = OpenApiParameter(
+    name="date",
+    type=OpenApiTypes.DATE,
+    location=OpenApiParameter.QUERY,
+    description=(
+        "Date that due and completion status refer to (YYYY-MM-DD, the "
+        "client's local date; defaults to today in the user's timezone)"
+    ),
 )
 
 
@@ -29,13 +109,15 @@ class RoutineListCreateView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     @extend_schema(
+        parameters=[DATE_PARAMETER],
         responses={200: RoutineSerializer(many=True)},
         summary="List User's Routines",
         description="Get all routines for the authenticated user",
     )
     def get(self, request):
-        routines = Routine.objects.filter(user=request.user).prefetch_related("tasks")
-        serializer = RoutineSerializer(routines, many=True)
+        serializer = RoutineSerializer(
+            routines_with_tasks(request), many=True, context=status_context(request)
+        )
         return Response(serializer.data)
 
     @extend_schema(
@@ -45,35 +127,59 @@ class RoutineListCreateView(APIView):
         description="Create a new routine for the authenticated user",
     )
     def post(self, request):
-        serializer = RoutineSerializer(data=request.data)
+        serializer = RoutineSerializer(
+            data=request.data, context=status_context(request)
+        )
         if serializer.is_valid():
             serializer.save(user=request.user)
             return Response(serializer.data, status=status.HTTP_201_CREATED)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
 
+@extend_schema_view(get=extend_schema(parameters=[DATE_PARAMETER]))
 class RoutineDetailView(RetrieveUpdateDestroyAPIView):
     serializer_class = RoutineSerializer
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
-        return Routine.objects.filter(user=self.request.user).prefetch_related("tasks")
+        return routines_with_tasks(self.request)
+
+    def get_serializer_context(self):
+        return {**super().get_serializer_context(), **status_context(self.request)}
 
     def perform_update(self, serializer):
         serializer.save(user=self.request.user)
+
+    def update(self, request, *args, **kwargs):
+        # Like UpdateModelMixin.update, but the response is serialized from a
+        # fresh fetch through the annotated queryset: saving drops the
+        # prefetched tasks, which would cost queries per task.
+        partial = kwargs.pop("partial", False)
+        instance = self.get_object()
+        serializer = self.get_serializer(instance, data=request.data, partial=partial)
+        serializer.is_valid(raise_exception=True)
+        self.perform_update(serializer)
+        instance = self.get_queryset().get(pk=instance.pk)
+        return Response(self.get_serializer(instance).data)
 
 
 class TaskListCreateView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     @extend_schema(
+        parameters=[DATE_PARAMETER],
         responses={200: TaskSerializer(many=True)},
         summary="List Tasks in Routine",
         description="Get all tasks for a specific routine",
     )
     def get(self, request, routine_id):
-        tasks = Task.objects.filter(routine_id=routine_id, routine__user=request.user)
-        serializer = TaskSerializer(tasks, many=True)
+        tasks = annotated_tasks(
+            request,
+            Task.objects.filter(
+                routine_id=routine_id, routine__user=request.user
+            ).select_related("routine"),
+        )
+        serializer = TaskSerializer(tasks, many=True, context=status_context(request))
         return Response(serializer.data)
 
     @extend_schema(
@@ -90,19 +196,28 @@ class TaskListCreateView(APIView):
                 {"error": "Routine not found"}, status=status.HTTP_404_NOT_FOUND
             )
 
-        serializer = TaskSerializer(data=request.data)
+        serializer = TaskSerializer(data=request.data, context=status_context(request))
         if serializer.is_valid():
             serializer.save(routine=routine)
             return Response(serializer.data, status=status.HTTP_201_CREATED)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
 
+@extend_schema_view(get=extend_schema(parameters=[DATE_PARAMETER]))
 class TaskDetailView(RetrieveUpdateDestroyAPIView):
     serializer_class = TaskSerializer
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
-        return Task.objects.filter(routine__user=self.request.user)
+        return annotated_tasks(
+            self.request,
+            Task.objects.filter(routine__user=self.request.user).select_related(
+                "routine"
+            ),
+        )
+
+    def get_serializer_context(self):
+        return {**super().get_serializer_context(), **status_context(self.request)}
 
 
 class TaskCompleteView(APIView):
@@ -137,6 +252,17 @@ class TaskCompleteView(APIView):
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
     @extend_schema(
+        parameters=[
+            OpenApiParameter(
+                name="date",
+                type=OpenApiTypes.DATE,
+                location=OpenApiParameter.QUERY,
+                description=(
+                    "Day whose completion is removed (YYYY-MM-DD, the client's "
+                    "local date; defaults to today in the user's timezone)"
+                ),
+            )
+        ],
         responses={204: OpenApiResponse(description="Task marked as incomplete")},
         summary="Mark Task as Uncompleted",
         description="Remove a completion for this task from today only",
@@ -149,28 +275,15 @@ class TaskCompleteView(APIView):
                 {"error": "Task not found"}, status=status.HTTP_404_NOT_FOUND
             )
 
-        import pytz
-
-        try:
-            user_tz = pytz.timezone(request.user.profile.timezone)
-        except (AttributeError, pytz.UnknownTimeZoneError):
-            user_tz = pytz.UTC
-
-        now_utc = timezone.now()
-        now_user_tz = now_utc.astimezone(user_tz)
-        target_date = now_user_tz.date()
-
-        start_of_day_local = datetime.combine(target_date, datetime.min.time())
-        end_of_day_local = datetime.combine(target_date, datetime.max.time())
-
-        start_of_day_utc = user_tz.localize(start_of_day_local).astimezone(pytz.UTC)
-        end_of_day_utc = user_tz.localize(end_of_day_local).astimezone(pytz.UTC)
+        start, end = local_day_bounds(
+            request.user, request_target_date(request, honour_param=True)
+        )
 
         today_completion = TaskCompletion.objects.filter(
             user=request.user,
             task=task,
-            completed_at__gte=start_of_day_utc,
-            completed_at__lte=end_of_day_utc,
+            completed_at__gte=start,
+            completed_at__lt=end,
         ).first()
 
         if today_completion is None:
@@ -242,31 +355,20 @@ class TaskReorderView(APIView):
 @api_view(["GET"])
 @permission_classes([permissions.IsAuthenticated])
 def today_routine(request):
-    from datetime import date, datetime
+    target_date = request_target_date(request)
 
-    date_param = request.query_params.get("date")
-    if date_param:
-        try:
-            target_date = datetime.strptime(date_param, "%Y-%m-%d").date()
-        except ValueError:
-            return Response(
-                {"error": "Invalid date format. Use YYYY-MM-DD"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-    else:
-        target_date = date.today()
-
-    all_tasks = (
+    all_tasks = annotated_tasks(
+        request,
         Task.objects.filter(routine__user=request.user)
         .select_related("routine")
-        .order_by("order", "created_at")
+        .order_by("order", "created_at"),
     )
 
     due_tasks = [task for task in all_tasks if task.is_due_today(target_date)]
 
     serializer = TodayRoutineSerializer(
         {"date": target_date, "tasks": due_tasks},
-        context={"request": request, "target_date": target_date},
+        context=status_context(request),
     )
 
     return Response(serializer.data)
