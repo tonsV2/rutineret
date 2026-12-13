@@ -40,6 +40,10 @@ app.conf.beat_schedule = {
         "task": "routines.tasks.cleanup_old_reminders",
         "schedule": 3600.0,  # Run every hour
     },
+    "flush-expired-tokens": {
+        "task": "users.tasks.flush_expired_tokens",
+        "schedule": 86400.0,  # Run daily
+    },
 }
 
 
