@@ -1,3 +1,5 @@
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
 import pytz
 from django.contrib.auth import authenticate
 from django.contrib.auth.password_validation import validate_password
@@ -6,12 +8,30 @@ from rest_framework import serializers
 from .models import DeviceToken, Role, User, UserProfile
 
 
-def validate_timezone_name(value):
+def canonical_timezone_name(value):
+    """Return the canonical IANA name for ``value``, or None if it is unknown.
+
+    pytz matches names case-insensitively but zoneinfo does not, so the stored
+    name must be the canonical one ("europe/copenhagen" becomes
+    "Europe/Copenhagen") and must load with zoneinfo as well.
+    """
     try:
-        pytz.timezone(value)
-    except pytz.UnknownTimeZoneError:
-        raise serializers.ValidationError(f"Unknown timezone: {value}")
-    return value
+        name = pytz.timezone(value).zone
+        ZoneInfo(name)
+    except (pytz.UnknownTimeZoneError, ZoneInfoNotFoundError, ValueError):
+        return None
+    return name
+
+
+class TimezoneField(serializers.CharField):
+    """A timezone name, validated and stored in its canonical form."""
+
+    def to_internal_value(self, data):
+        value = super().to_internal_value(data)
+        name = canonical_timezone_name(value)
+        if name is None:
+            raise serializers.ValidationError(f"Unknown timezone: {value}")
+        return name
 
 
 class RoleSerializer(serializers.ModelSerializer):
@@ -26,9 +46,7 @@ class UserProfileSerializer(serializers.ModelSerializer):
     role_ids = serializers.ListField(
         child=serializers.IntegerField(), write_only=True, required=False
     )
-    timezone = serializers.CharField(
-        required=False, validators=[validate_timezone_name]
-    )
+    timezone = TimezoneField(required=False)
 
     class Meta:
         model = UserProfile
@@ -211,11 +229,17 @@ class DeviceTokenSerializer(serializers.ModelSerializer):
     # Declared explicitly to drop the model's unique validator: registration
     # is an upsert, so an existing token must not fail validation.
     token = serializers.CharField()
-    timezone = serializers.CharField(
-        write_only=True, required=False, validators=[validate_timezone_name]
-    )
+    timezone = TimezoneField(write_only=True, required=False)
 
     class Meta:
         model = DeviceToken
-        fields = ["id", "token", "platform", "device_id", "active", "created_at", "timezone"]
+        fields = [
+            "id",
+            "token",
+            "platform",
+            "device_id",
+            "active",
+            "created_at",
+            "timezone",
+        ]
         read_only_fields = ["id", "active", "created_at"]
